@@ -1,0 +1,29 @@
+# /etc/second-screen-client.conf
+# Configuration for /usr/local/bin/screen-on and /usr/local/bin/screen-off.
+
+# DRM connector under /sys/class/drm/ (e.g. <drm-connector>), or "auto".
+DRM_CONNECTOR="auto"
+
+# Backlight device under /sys/class/backlight/ (e.g. <backlight-device>), or "auto".
+BACKLIGHT_DEVICE="auto"
+
+# Display power-off mode:
+#   drm       - Write "off" to DRM connector status and "4" to bl_power (if present).
+#               Panel stays off even if a key is pressed on the client keyboard.
+#   backlight - Write "4" to bl_power only.
+#               VT console unblanking on keypress can re-enable DPMS and backlight.
+#   none      - Do not alter DRM connector status or backlight power (useful for
+#               external monitors/TVs that sleep automatically on signal loss).
+SCREEN_OFF_MODE="drm"
+
+# Brightness restoration on screen-on:
+#   auto - Restore brightness saved by screen-off (or 75% of max_brightness if unset/0).
+#   N%   - Set brightness to N percent of max_brightness (e.g. 80%).
+#   N    - Set explicit raw brightness value clamped to max_brightness.
+RESTORE_BRIGHTNESS="auto"
+
+# TTY allocated to Moonlight kiosk and restored when exiting.
+TTY_DEVICE="/dev/tty1"
+
+# Restart getty@<tty>.service when screen-off runs ("true" or "false").
+RESTORE_GETTY="true"

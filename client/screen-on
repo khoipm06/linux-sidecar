@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+
+CLIENT_CONF="${SECOND_SCREEN_CLIENT_CONF:-/etc/second-screen-client.conf}"
+if [[ -r "$CLIENT_CONF" ]]; then
+    # shellcheck source=/dev/null
+    source "$CLIENT_CONF"
+fi
+
+SYSFS_ROOT="${SYSFS_ROOT:-/sys}"
+STATE_DIR="${STATE_DIR:-/run/second-screen}"
+DRM_CONNECTOR="${DRM_CONNECTOR:-auto}"
+BACKLIGHT_DEVICE="${BACKLIGHT_DEVICE:-auto}"
+SCREEN_OFF_MODE="${SCREEN_OFF_MODE:-drm}"
+RESTORE_BRIGHTNESS="${RESTORE_BRIGHTNESS:-auto}"
+WAIT_FOR_CONNECT="${WAIT_FOR_CONNECT:-true}"
+
+find_drm_connector() {
+    if [[ "$DRM_CONNECTOR" != "auto" && -n "$DRM_CONNECTOR" ]]; then
+        local explicit="$SYSFS_ROOT/class/drm/$DRM_CONNECTOR"
+        if [[ -f "$explicit/status" ]]; then
+            printf '%s\n' "$explicit"
+            return 0
+        fi
+        return 1
+    fi
+
+    # Prefer the exact connector forced off by screen-off so external outputs
+    # are restored instead of selecting an unplugged port.
+    if [[ -r "$STATE_DIR/drm_connector" ]]; then
+        local saved
+        saved="$(cat "$STATE_DIR/drm_connector" 2>/dev/null || true)"
+        if [[ -n "$saved" && "$saved" != */* && -f "$SYSFS_ROOT/class/drm/$saved/status" ]]; then
+            printf '%s\n' "$SYSFS_ROOT/class/drm/$saved"
+            return 0
+        fi
+    fi
+
+    local cand
+    for cand in \
+        "$SYSFS_ROOT"/class/drm/card*-eDP-* \
+        "$SYSFS_ROOT"/class/drm/card*-LVDS-* \
+        "$SYSFS_ROOT"/class/drm/card*-DSI-*; do
+        if [[ -f "$cand/status" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    for cand in "$SYSFS_ROOT"/class/drm/card*-*; do
+        if [[ -f "$cand/status" && "$(cat "$cand/status" 2>/dev/null || true)" == "connected" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    for cand in "$SYSFS_ROOT"/class/drm/card*-*; do
+        if [[ -f "$cand/status" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_backlight() {
+    if [[ "$BACKLIGHT_DEVICE" != "auto" && -n "$BACKLIGHT_DEVICE" ]]; then
+        local explicit="$SYSFS_ROOT/class/backlight/$BACKLIGHT_DEVICE"
+        if [[ -d "$explicit" ]]; then
+            printf '%s\n' "$explicit"
+            return 0
+        fi
+        return 1
+    fi
+
+    local cand
+    for cand in "$SYSFS_ROOT"/class/backlight/*; do
+        if [[ -f "$cand/bl_power" || -f "$cand/brightness" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+clamp_brightness() {
+    local val=$(( 10#$1 ))
+    local max_val=$(( 10#$2 ))
+    if (( val < 1 )); then
+        val=1
+    fi
+    if (( max_val > 0 && val > max_val )); then
+        val="$max_val"
+    fi
+    printf '%s\n' "$val"
+}
+
+if [[ "$SCREEN_OFF_MODE" == "none" ]]; then
+    exit 0
+fi
+
+if DRM_DIR="$(find_drm_connector)"; then
+    cur_status="$(cat "$DRM_DIR/status" 2>/dev/null || true)"
+    if [[ "$cur_status" != "connected" || -f "$STATE_DIR/drm_connector" ]]; then
+        if printf 'detect\n' > "$DRM_DIR/status" 2>/dev/null; then
+            if [[ "$WAIT_FOR_CONNECT" == "true" ]]; then
+                for _ in $(seq 1 20); do
+                    if [[ "$(cat "$DRM_DIR/status" 2>/dev/null || true)" == "connected" ]]; then
+                        break
+                    fi
+                    sleep 0.1
+                done
+            fi
+            rm -f "$STATE_DIR/drm_connector" 2>/dev/null || true
+        else
+            echo "Warning: failed to write 'detect' to $DRM_DIR/status" >&2
+        fi
+    fi
+fi
+
+if BL_DIR="$(find_backlight)"; then
+    if [[ -f "$BL_DIR/bl_power" ]]; then
+        if ! printf '0\n' > "$BL_DIR/bl_power" 2>/dev/null; then
+            echo "Warning: failed to write '0' to $BL_DIR/bl_power" >&2
+        fi
+    fi
+
+    if [[ -f "$BL_DIR/brightness" ]]; then
+        max_b=0
+        if [[ -r "$BL_DIR/max_brightness" ]]; then
+            raw_max="$(cat "$BL_DIR/max_brightness" 2>/dev/null || echo 0)"
+            if [[ "$raw_max" =~ ^[0-9]+$ ]]; then
+                max_b=$(( 10#$raw_max ))
+            fi
+        fi
+
+        target_b=""
+        if [[ "$RESTORE_BRIGHTNESS" == "auto" ]]; then
+            if [[ -r "$STATE_DIR/brightness" ]]; then
+                saved="$(cat "$STATE_DIR/brightness" 2>/dev/null || true)"
+                if [[ "$saved" =~ ^[0-9]+$ ]] && (( 10#$saved > 0 )); then
+                    target_b="$(clamp_brightness "$saved" "$max_b")"
+                fi
+            fi
+            if [[ -z "$target_b" && max_b -gt 0 ]]; then
+                cur_b="$(cat "$BL_DIR/brightness" 2>/dev/null || echo 0)"
+                if [[ ! "$cur_b" =~ ^[0-9]+$ ]] || (( 10#$cur_b == 0 )); then
+                    target_b="$(clamp_brightness $(( max_b * 75 / 100 )) "$max_b")"
+                fi
+            fi
+        elif [[ "$RESTORE_BRIGHTNESS" =~ ^([0-9]+)%$ ]]; then
+            pct=$(( 10#${BASH_REMATCH[1]} ))
+            if (( max_b > 0 )); then
+                target_b="$(clamp_brightness $(( max_b * pct / 100 )) "$max_b")"
+            fi
+        elif [[ "$RESTORE_BRIGHTNESS" =~ ^[0-9]+$ ]]; then
+            target_b="$(clamp_brightness "$RESTORE_BRIGHTNESS" "$max_b")"
+        fi
+
+        if [[ -n "$target_b" ]]; then
+            if ! printf '%s\n' "$target_b" > "$BL_DIR/brightness" 2>/dev/null; then
+                echo "Warning: failed to write '$target_b' to $BL_DIR/brightness" >&2
+            fi
+        fi
+    fi
+fi

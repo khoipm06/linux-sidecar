@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Linux Sidecar Tray
+Comment=System tray indicator for wireless extended display
+Exec={{BIN_PATH}} tray
+Icon=video-display
+Terminal=false
+Categories=Utility;
+X-GNOME-Autostart-enabled=true

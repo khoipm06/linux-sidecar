@@ -1,0 +1,27 @@
+[Unit]
+Description=Moonlight Direct KMS/EGLFS Kiosk
+After=network-online.target
+Wants=network-online.target
+Conflicts=getty@{{TTY_NAME}}.service
+
+[Service]
+Type=simple
+User={{CLIENT_USER}}
+Group={{CLIENT_GROUP}}
+SupplementaryGroups=video render input
+WorkingDirectory={{CLIENT_HOME}}
+TTYPath=/dev/{{TTY_NAME}}
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+Environment=XDG_RUNTIME_DIR=/run/user/{{CLIENT_UID}}
+Environment=QT_QPA_PLATFORM=eglfs
+Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
+
+ExecStartPre=+/usr/local/bin/screen-on
+ExecStart={{MOONLIGHT_BIN}} stream {{HOST_ADDRESS}} "{{APP_NAME}}" --quit-after
+ExecStopPost=+/usr/local/bin/screen-off
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

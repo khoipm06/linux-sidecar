@@ -1,0 +1,141 @@
+import pathlib
+import sys
+import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+
+from linux_sidecar.config import (
+    DEFAULT_CONFIG,
+    default_config_path,
+    load_config,
+    normalize_config,
+    validate_config,
+)
+from linux_sidecar.layout import DisplayOutput, compute_layout
+
+
+class LayoutMathTests(unittest.TestCase):
+    def test_right_position_with_fractional_scale(self) -> None:
+        outputs = [
+            DisplayOutput(name="DP-1", x=0, y=0, width=2560, height=1600, scale=1.5, priority=1),
+            DisplayOutput(name="Virtual-1", x=0, y=0, width=1920, height=1080, scale=1.0, priority=2),
+        ]
+        plan = compute_layout(outputs, "Virtual-1", position="right")
+        self.assertEqual(plan.virtual_position, (1707, 0))
+        self.assertEqual(plan.virtual_priority, 2)
+        self.assertEqual(plan.physical_positions, {})
+
+    def test_left_position_shifts_physical_non_negative(self) -> None:
+        outputs = [
+            DisplayOutput(name="DP-1", x=0, y=0, width=1920, height=1080, scale=1.0, priority=1),
+            DisplayOutput(name="Virtual-1", x=0, y=0, width=1280, height=720, scale=1.0, priority=2),
+        ]
+        plan = compute_layout(outputs, "Virtual-1", position="left")
+        self.assertEqual(plan.virtual_position, (0, 0))
+        self.assertEqual(plan.physical_positions, {"DP-1": (1280, 0)})
+
+    def test_above_and_below_with_rotated_physical_display(self) -> None:
+        outputs = [
+            DisplayOutput(name="DP-1", x=100, y=50, width=1920, height=1080, rotation=2, priority=2),
+            DisplayOutput(name="Virtual-1", x=0, y=0, width=1920, height=1080, priority=3),
+        ]
+        above = compute_layout(outputs, "Virtual-1", position="above")
+        self.assertEqual(above.virtual_position, (0, 0))
+        self.assertEqual(above.physical_positions, {"DP-1": (0, 1080)})
+
+        below = compute_layout(outputs, "Virtual-1", position="below")
+        self.assertEqual(below.virtual_position, (0, 1920))
+        self.assertEqual(below.physical_positions, {"DP-1": (0, 0)})
+
+    def test_disabled_output_preserved_and_stop_renormalizes(self) -> None:
+        outputs = [
+            DisplayOutput(name="DP-1", x=1920, y=0, width=1920, height=1080, priority=1),
+            DisplayOutput(name="HDMI-A-1", x=0, y=0, width=1920, height=1080, enabled=False, priority=2),
+            DisplayOutput(name="Virtual-1", x=0, y=0, width=1920, height=1080, priority=3),
+        ]
+        plan_on = compute_layout(outputs, "Virtual-1", position="left", disabled_names=["HDMI-A-1"])
+        self.assertEqual(plan_on.disable_outputs, ["HDMI-A-1"])
+        self.assertEqual(plan_on.virtual_position, (0, 0))
+
+        plan_off = compute_layout([o for o in outputs if o.name != "Virtual-1"], "Virtual-1")
+        self.assertIsNone(plan_off.virtual_position)
+        self.assertEqual(plan_off.physical_positions, {"DP-1": (0, 0)})
+
+    def test_fallback_resolution_when_virtual_size_missing(self) -> None:
+        outputs = [
+            DisplayOutput(name="DP-1", x=0, y=0, width=1920, height=1080, priority=1),
+            DisplayOutput(name="Virtual-1", x=0, y=0, width=0, height=0, priority=2),
+        ]
+        plan = compute_layout(outputs, "Virtual-1", position="left", fallback_resolution="1280x800")
+        self.assertEqual(plan.virtual_size, (1280, 800))
+        self.assertEqual(plan.physical_positions, {"DP-1": (1280, 0)})
+
+    def test_no_active_physical_displays(self) -> None:
+        outputs = [DisplayOutput(name="Virtual-1", width=1920, height=1080)]
+        plan = compute_layout(outputs, "Virtual-1", position="right")
+        self.assertEqual(plan.virtual_position, (0, 0))
+        self.assertEqual(plan.virtual_priority, 1)
+
+
+class ConfigValidationTests(unittest.TestCase):
+    def test_legacy_ssh_inference_and_null_handling(self) -> None:
+        cfg = normalize_config({"client_host": "192.168.1.50", "client_user": None, "use_sudo": True})
+        self.assertEqual(cfg["client_mode"], "ssh-systemd")
+        self.assertEqual(cfg["client_user"], "")
+
+        manual_cfg = normalize_config({"client_host": None, "client_mode": None})
+        self.assertEqual(manual_cfg["client_mode"], "manual")
+        self.assertEqual(validate_config(manual_cfg, require_client=True), [])
+
+    def test_validate_rejects_invalid_fields(self) -> None:
+        bad = DEFAULT_CONFIG.copy()
+        bad.update({
+            "display_backend": "unknown-wm",
+            "client_mode": "ssh-systemd",
+            "client_host": "-oProxyCommand=evil",
+            "client_user": "alice@evil",
+            "client_port": True,
+            "refresh_rate": 60.5,
+            "scale": float("nan"),
+            "resolution": "000x000",
+            "position": "diagonal",
+            "ssh_timeout_sec": 0,
+            "poll_interval_sec": -1,
+            "use_sudo": "yes",
+        })
+        errors = validate_config(bad, require_client=True)
+        self.assertGreaterEqual(len(errors), 10)
+
+    def test_corrupt_json_falls_back_to_defaults(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = pathlib.Path(tmp) / "config.json"
+            p.write_text("{broken", encoding="utf-8")
+            self.assertEqual(load_config(p), DEFAULT_CONFIG)
+
+    def test_default_config_path_prefers_new_and_falls_back_to_legacy(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg = pathlib.Path(tmp)
+            legacy = xdg / "second-screen" / "config.json"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text("{}", encoding="utf-8")
+            env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("LINUX_SIDECAR_CONFIG", "SECOND_SCREEN_CONFIG")
+            }
+            env["XDG_CONFIG_HOME"] = str(xdg)
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(default_config_path(), legacy)
+                primary = xdg / "linux-sidecar" / "config.json"
+                primary.parent.mkdir(parents=True)
+                primary.write_text("{}", encoding="utf-8")
+                self.assertEqual(default_config_path(), primary)
+
+
+if __name__ == "__main__":
+    unittest.main()

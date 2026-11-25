@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+shopt -s nullglob
+
+CLIENT_CONF="${SECOND_SCREEN_CLIENT_CONF:-/etc/second-screen-client.conf}"
+if [[ -r "$CLIENT_CONF" ]]; then
+    # shellcheck source=/dev/null
+    source "$CLIENT_CONF"
+fi
+
+SYSFS_ROOT="${SYSFS_ROOT:-/sys}"
+STATE_DIR="${STATE_DIR:-/run/second-screen}"
+DRM_CONNECTOR="${DRM_CONNECTOR:-auto}"
+BACKLIGHT_DEVICE="${BACKLIGHT_DEVICE:-auto}"
+SCREEN_OFF_MODE="${SCREEN_OFF_MODE:-drm}"
+TTY_DEVICE="${TTY_DEVICE:-/dev/tty1}"
+RESTORE_GETTY="${RESTORE_GETTY:-true}"
+
+find_drm_connector() {
+    if [[ "$DRM_CONNECTOR" != "auto" && -n "$DRM_CONNECTOR" ]]; then
+        local explicit="$SYSFS_ROOT/class/drm/$DRM_CONNECTOR"
+        if [[ -f "$explicit/status" ]]; then
+            printf '%s\n' "$explicit"
+            return 0
+        fi
+        return 1
+    fi
+
+    local cand
+    for cand in \
+        "$SYSFS_ROOT"/class/drm/card*-eDP-* \
+        "$SYSFS_ROOT"/class/drm/card*-LVDS-* \
+        "$SYSFS_ROOT"/class/drm/card*-DSI-*; do
+        if [[ -f "$cand/status" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    for cand in "$SYSFS_ROOT"/class/drm/card*-*; do
+        if [[ -f "$cand/status" && "$(cat "$cand/status" 2>/dev/null || true)" == "connected" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+
+    if [[ -r "$STATE_DIR/drm_connector" ]]; then
+        local saved
+        saved="$(cat "$STATE_DIR/drm_connector" 2>/dev/null || true)"
+        if [[ -n "$saved" && "$saved" != */* && -f "$SYSFS_ROOT/class/drm/$saved/status" ]]; then
+            printf '%s\n' "$SYSFS_ROOT/class/drm/$saved"
+            return 0
+        fi
+    fi
+
+    for cand in "$SYSFS_ROOT"/class/drm/card*-*; do
+        if [[ -f "$cand/status" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_backlight() {
+    if [[ "$BACKLIGHT_DEVICE" != "auto" && -n "$BACKLIGHT_DEVICE" ]]; then
+        local explicit="$SYSFS_ROOT/class/backlight/$BACKLIGHT_DEVICE"
+        if [[ -d "$explicit" ]]; then
+            printf '%s\n' "$explicit"
+            return 0
+        fi
+        return 1
+    fi
+
+    local cand
+    for cand in "$SYSFS_ROOT"/class/backlight/*; do
+        if [[ -f "$cand/bl_power" || -f "$cand/brightness" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+BL_DIR=""
+if [[ "$SCREEN_OFF_MODE" != "none" ]] && BL_DIR="$(find_backlight)"; then
+    if [[ -r "$BL_DIR/brightness" ]]; then
+        cur_b="$(cat "$BL_DIR/brightness" 2>/dev/null || true)"
+        if [[ "$cur_b" =~ ^[0-9]+$ ]] && (( 10#$cur_b > 0 )); then
+            mkdir -p "$STATE_DIR" 2>/dev/null || true
+            printf '%s\n' "$(( 10#$cur_b ))" > "$STATE_DIR/brightness" 2>/dev/null || true
+        fi
+    fi
+fi
+
+# Restore keyboard mode and getty before powering off the display so TTY
+# initialization does not immediately unblank the backlight in backlight mode.
+if [[ -c "$TTY_DEVICE" ]] && command -v kbd_mode >/dev/null 2>&1; then
+    kbd_mode -u -C "$TTY_DEVICE" 2>/dev/null || true
+fi
+
+if [[ "$RESTORE_GETTY" == "true" ]] && command -v systemctl >/dev/null 2>&1; then
+    tty_name="$(basename "$TTY_DEVICE")"
+    # --no-block avoids a deadlock with moonlight.service's Conflicts=getty@ during ExecStopPost.
+    systemctl start --no-block "getty@${tty_name}.service" 2>/dev/null || true
+fi
+
+if [[ "$SCREEN_OFF_MODE" == "none" ]]; then
+    exit 0
+fi
+
+# Forcing the DRM connector offline prevents VT console unblanking on keypress
+# from restoring DPMS and resetting bl_power back to 0.
+if [[ "$SCREEN_OFF_MODE" == "drm" ]]; then
+    if DRM_DIR="$(find_drm_connector)"; then
+        mkdir -p "$STATE_DIR" 2>/dev/null || true
+        printf '%s\n' "$(basename "$DRM_DIR")" > "$STATE_DIR/drm_connector" 2>/dev/null || true
+        if ! printf 'off\n' > "$DRM_DIR/status" 2>/dev/null; then
+            echo "Warning: failed to write 'off' to $DRM_DIR/status" >&2
+        fi
+    fi
+fi
+
+if [[ -n "$BL_DIR" && -f "$BL_DIR/bl_power" ]]; then
+    if ! printf '4\n' > "$BL_DIR/bl_power" 2>/dev/null; then
+        echo "Warning: failed to write '4' to $BL_DIR/bl_power" >&2
+    fi
+fi

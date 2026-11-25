@@ -1,0 +1,11 @@
+[Unit]
+Description=Power off internal panel on boot for headless display client
+After=systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/screen-off
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

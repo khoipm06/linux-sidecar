@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit and integration tests
+        run: PYTHONPATH=src python3 -m unittest discover -s tests -v
+      - name: Verify package installation and CLI entrypoint
+        run: |
+          python3 -m pip install --no-deps .
+          linux-sidecar --version
+          linux-sidecar --help >/dev/null
+          second-screen --version
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python3 -m pip install ruff
+      - name: Lint Python sources
+        run: ruff check src tests
+      - name: Syntax-check and ShellCheck shell scripts
+        run: |
+          bash -n scripts/*.sh client/screen-on client/screen-off host/sunshine/*.sh
+          shellcheck scripts/*.sh client/screen-on client/screen-off host/sunshine/*.sh

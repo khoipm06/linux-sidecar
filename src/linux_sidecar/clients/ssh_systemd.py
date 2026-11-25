@@ -1,0 +1,201 @@
+"""SSH + systemd client adapter for headless Linux KMS/EGLFS kiosks."""
+
+from __future__ import annotations
+
+import pathlib
+import shlex
+import subprocess
+from typing import Any
+
+from linux_sidecar.clients.base import ClientAdapter
+from linux_sidecar.config import effective_client_user, str_field
+
+
+def build_ssh_base_cmd(cfg: dict[str, Any], timeout_override: int | None = None) -> list[str]:
+    timeout = timeout_override if timeout_override is not None else int(cfg.get("ssh_timeout_sec", 3))
+    port = int(cfg.get("client_port", 22))
+    user = effective_client_user(cfg)
+    host = str_field(cfg, "client_host")
+
+    cmd = [
+        "ssh",
+        "-o", f"ConnectTimeout={timeout}",
+        "-o", "BatchMode=yes",
+        "-p", str(port),
+    ]
+    identity = str_field(cfg, "ssh_identity_file")
+    if identity:
+        cmd.extend(["-i", str(pathlib.Path(identity).expanduser())])
+    cmd.extend(["--", f"{user}@{host}"])
+    return cmd
+
+
+def parse_remote_status_output(stdout: str) -> dict[str, str]:
+    result = {
+        "service_state": "unknown",
+        "backlight_device": "none",
+        "backlight_power": "unknown",
+        "drm_status": "unknown",
+        "drm_dpms": "unknown",
+    }
+    for line in stdout.splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key in result and value:
+            result[key] = value
+    return result
+
+
+def format_display_state(remote: dict[str, str]) -> str:
+    drm_status = remote.get("drm_status", "unknown")
+    drm_dpms = remote.get("drm_dpms", "unknown")
+    bl_power = remote.get("backlight_power", "unknown")
+    bl_dev = remote.get("backlight_device", "none")
+
+    if drm_status == "disconnected":
+        return "OFF (DRM connector forced off)"
+    if bl_power == "4":
+        return f"OFF (backlight off / {bl_dev})"
+    if bl_power == "0":
+        if drm_dpms.lower() == "off":
+            return "BLANKED (DPMS off)"
+        return f"ON ({bl_dev})"
+    if drm_dpms != "unknown":
+        return f"DPMS {drm_dpms}"
+    return "unknown"
+
+
+class SshSystemdClientAdapter(ClientAdapter):
+    mode = "ssh-systemd"
+
+    def _run_service_action(self, action: str) -> tuple[bool, str]:
+        service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
+        prefix = "sudo -n " if self.config.get("use_sudo", True) else ""
+        remote_cmd = f"{prefix}systemctl {shlex.quote(action)} {shlex.quote(service)}"
+
+        timeout = int(self.config.get("ssh_timeout_sec", 3))
+        ssh_cmd = build_ssh_base_cmd(self.config) + [remote_cmd]
+        try:
+            res = subprocess.run(
+                ssh_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 10,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"SSH command timed out connecting to {str_field(self.config, 'client_host')}."
+        except OSError as exc:
+            return False, f"Failed to execute ssh: {exc}"
+
+        if res.returncode == 0:
+            return True, ""
+        return False, res.stderr.strip() or f"ssh exited with status {res.returncode}"
+
+    def start(self) -> tuple[bool, str]:
+        host = str_field(self.config, "client_host")
+        if not host:
+            return False, "client_host is required when client_mode is 'ssh-systemd'."
+        ok, err = self._run_service_action("start")
+        if ok:
+            return True, f"Started {str_field(self.config, 'client_service', 'moonlight.service')} on {host}."
+        return False, f"Failed to start {str_field(self.config, 'client_service')} on {host}: {err}"
+
+    def stop(self) -> tuple[bool, str]:
+        host = str_field(self.config, "client_host")
+        if not host:
+            return True, ""
+        ok, err = self._run_service_action("stop")
+        if ok:
+            return True, f"Stopped {str_field(self.config, 'client_service', 'moonlight.service')} on {host}."
+        return False, f"remote stop failed: {err}"
+
+    def status(self) -> dict[str, Any]:
+        client_host = str_field(self.config, "client_host")
+        client_user = effective_client_user(self.config)
+        client_name = str_field(self.config, "client_name") or client_host or "Unconfigured"
+        service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
+        backlight_pref = str_field(self.config, "client_backlight", "auto") or "auto"
+
+        online = False
+        remote_info = parse_remote_status_output("")
+
+        if client_host:
+            if backlight_pref == "auto":
+                bl_snippet = (
+                    'bl_dev=none; bl_pow=unknown; '
+                    'for d in /sys/class/backlight/*; do '
+                    'if [ -r "$d/bl_power" ]; then '
+                    'bl_dev=$(basename "$d"); '
+                    'bl_pow=$(cat "$d/bl_power" 2>/dev/null || echo unknown); break; fi; '
+                    'done'
+                )
+            else:
+                quoted_bl = shlex.quote(backlight_pref)
+                bl_snippet = (
+                    f'bl_dev={quoted_bl}; '
+                    f'bl_pow=$(cat /sys/class/backlight/{quoted_bl}/bl_power 2>/dev/null || echo unknown)'
+                )
+
+            drm_snippet = (
+                'drm_st=unknown; drm_dpms=unknown; drm_c=""; '
+                'if [ -r /run/second-screen/drm_connector ]; then '
+                'saved_c=$(cat /run/second-screen/drm_connector 2>/dev/null || true); '
+                'case "$saved_c" in ""|*/*) ;; *) '
+                'if [ -r "/sys/class/drm/$saved_c/status" ]; then '
+                'drm_c="/sys/class/drm/$saved_c"; fi ;; esac; '
+                'fi; '
+                'if [ -z "$drm_c" ]; then '
+                'for c in /sys/class/drm/card*-eDP-* '
+                '/sys/class/drm/card*-LVDS-* /sys/class/drm/card*-DSI-*; do '
+                'if [ -r "$c/status" ]; then drm_c="$c"; break; fi; '
+                'done; '
+                'fi; '
+                'if [ -z "$drm_c" ]; then '
+                'for c in /sys/class/drm/card*-*; do '
+                'if [ -r "$c/status" ] && [ "$(cat "$c/status" 2>/dev/null)" = "connected" ]; '
+                'then drm_c="$c"; break; fi; '
+                'done; '
+                'fi; '
+                'if [ -n "$drm_c" ]; then '
+                'drm_st=$(cat "$drm_c/status" 2>/dev/null || echo unknown); '
+                'drm_dpms=$(cat "$drm_c/dpms" 2>/dev/null || echo unknown); '
+                'fi'
+            )
+
+            probe_script = (
+                f'svc=$(systemctl is-active {shlex.quote(service)} 2>/dev/null || true); '
+                '[ -z "$svc" ] && svc=unknown; '
+                f'{bl_snippet}; '
+                f'{drm_snippet}; '
+                'printf "service_state=%s\\nbacklight_device=%s\\nbacklight_power=%s\\n'
+                'drm_status=%s\\ndrm_dpms=%s\\n" '
+                '"$svc" "$bl_dev" "$bl_pow" "$drm_st" "$drm_dpms"'
+            )
+            remote_probe = f"sh -c {shlex.quote(probe_script)}"
+            timeout = min(int(self.config.get("ssh_timeout_sec", 3)), 5)
+            ssh_cmd = build_ssh_base_cmd(self.config, timeout_override=timeout) + [remote_probe]
+            try:
+                res = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout + 4)
+                if res.returncode == 0:
+                    online = True
+                    remote_info = parse_remote_status_output(res.stdout)
+            except Exception:
+                pass
+
+        return {
+            "mode": self.mode,
+            "client_name": client_name,
+            "client_host": client_host,
+            "client_user": client_user,
+            "client_service": service,
+            "online": online,
+            "service_state": remote_info["service_state"],
+            "backlight_device": remote_info["backlight_device"],
+            "backlight_power": remote_info["backlight_power"],
+            "drm_status": remote_info["drm_status"],
+            "drm_dpms": remote_info["drm_dpms"],
+            "display_state": format_display_state(remote_info),
+        }

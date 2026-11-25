@@ -1,0 +1,371 @@
+"""High-level orchestration for host display backends, Sunshine, and client adapters."""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+from linux_sidecar.backends import DisplayBackend, create_backend, detect_backend_name
+from linux_sidecar.clients import create_client_adapter
+from linux_sidecar.config import (
+    effective_host_name,
+    load_config,
+    str_field,
+    validate_config,
+)
+from linux_sidecar.sunshine import detect_sunshine_service, ensure_sunshine_running
+
+
+class SidecarController:
+    def __init__(self, config_path: pathlib.Path, config: dict[str, Any] | None = None):
+        self.config_path = config_path
+        self.config = config if config is not None else load_config(config_path)
+
+    def reload_config(self) -> dict[str, Any]:
+        self.config = load_config(self.config_path)
+        return self.config
+
+    def get_backend(self) -> DisplayBackend | None:
+        return create_backend(self.config)
+
+    def notify(self, title: str, message: str, icon: str = "video-display", urgency: str = "normal") -> None:
+        if not shutil.which("notify-send"):
+            return
+        try:
+            subprocess.run(
+                ["notify-send", "-a", "Linux Sidecar", "-i", icon, "-u", urgency, title, message],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception:
+            pass
+
+    def is_active(self) -> bool:
+        backend = self.get_backend()
+        if not backend or not backend.is_available():
+            return False
+        return backend.is_active()
+
+    def _backend_error_message(self, backend: DisplayBackend | None) -> str:
+        configured = str_field(self.config, "display_backend", "auto")
+        if backend is None:
+            return (
+                f"No supported display backend detected (display_backend='{configured}', "
+                f"XDG_SESSION_TYPE={os.environ.get('XDG_SESSION_TYPE', 'unset')}, "
+                f"XDG_CURRENT_DESKTOP={os.environ.get('XDG_CURRENT_DESKTOP', 'unset')}). "
+                "Supported backends: kde-wayland, hyprland, sway, x11, custom. Run 'linux-sidecar doctor'."
+            )
+        missing = backend.missing_requirements()
+        return f"Backend '{backend.name}' is missing required dependencies: {', '.join(missing)}."
+
+    def start_screen(self, verbose: bool = True) -> tuple[bool, str]:
+        errors = validate_config(self.config, require_client=True)
+        if errors:
+            msg = "; ".join(errors)
+            if verbose:
+                print(f"Error: {msg}", file=sys.stderr)
+            return False, msg
+
+        backend = self.get_backend()
+        if backend is None or not backend.is_available():
+            msg = self._backend_error_message(backend)
+            if verbose:
+                print(f"Error: {msg}", file=sys.stderr)
+            return False, msg
+
+        if verbose:
+            print("[1/3] Checking Sunshine streaming server...")
+        sunshine_ok, sunshine_msg = ensure_sunshine_running(self.config)
+        if not sunshine_ok:
+            if verbose:
+                print(f"Error: {sunshine_msg}", file=sys.stderr)
+            return False, sunshine_msg
+
+        previously_disabled = [
+            o.name
+            for o in backend.list_outputs()
+            if o.name != backend.virtual_output_name() and not o.enabled
+        ]
+
+        was_active = backend.is_active()
+        resolution = str_field(self.config, "resolution", "1920x1080")
+        refresh_rate = int(self.config.get("refresh_rate", 60))
+        scale = float(self.config.get("scale", 1.0))
+
+        if not was_active:
+            if verbose:
+                print(
+                    f"[2/3] Creating virtual monitor ({backend.virtual_output_name()} @ "
+                    f"{resolution} via {backend.name})..."
+                )
+            created_ok, created_msg = backend.create_virtual(resolution, refresh_rate, scale)
+            if not created_ok:
+                if verbose:
+                    print(f"Error: {created_msg}", file=sys.stderr)
+                return False, created_msg
+        backend.arrange(previously_disabled)
+
+        adapter = create_client_adapter(self.config)
+        if verbose:
+            print(f"[3/3] Preparing client ({adapter.mode})...")
+        client_ok, client_msg = adapter.start()
+        if client_ok:
+            msg = (
+                f"Extended display active ({backend.virtual_output_name()} @ "
+                f"{resolution}Hz={refresh_rate}, {backend.name})."
+            )
+            if adapter.mode == "manual":
+                msg = f"Extended display ready ({backend.virtual_output_name()} @ {resolution}). {client_msg}"
+            if verbose:
+                print(msg)
+            return True, msg
+
+        if not was_active:
+            backend.destroy_virtual()
+            backend.arrange(previously_disabled)
+
+        if verbose:
+            print(f"Error: {client_msg}", file=sys.stderr)
+        return False, client_msg
+
+    def stop_screen(self, verbose: bool = True) -> tuple[bool, str]:
+        errors = validate_config(self.config, require_client=False)
+        if errors:
+            msg = "; ".join(errors)
+            if verbose:
+                print(f"Error: {msg}", file=sys.stderr)
+            return False, msg
+
+        adapter = create_client_adapter(self.config)
+        remote_warning = ""
+        if adapter.mode != "manual":
+            if verbose:
+                print(f"[1/2] Stopping client ({adapter.mode})...")
+            ok, err = adapter.stop()
+            if not ok:
+                remote_warning = f" ({err})"
+
+        backend = self.get_backend()
+        if backend is None or not backend.is_available():
+            msg = self._backend_error_message(backend)
+            if verbose:
+                print(f"Error: {msg}", file=sys.stderr)
+            return False, msg
+
+        if verbose:
+            print(f"[2/2] Removing virtual monitor ({backend.virtual_output_name()})...")
+        backend.destroy_virtual()
+        backend.arrange([])
+
+        msg = f"Extended display disconnected{remote_warning}."
+        if verbose:
+            print(msg)
+        return True, msg
+
+    def toggle_screen(self, verbose: bool = True) -> tuple[bool, str]:
+        if self.is_active():
+            return self.stop_screen(verbose=verbose)
+        return self.start_screen(verbose=verbose)
+
+    def hook_start(
+        self,
+        width: int | None = None,
+        height: int | None = None,
+        fps: int | None = None,
+    ) -> tuple[bool, str]:
+        backend = self.get_backend()
+        if backend is None or not backend.is_available():
+            return False, self._backend_error_message(backend)
+
+        resolution = str_field(self.config, "resolution", "1920x1080")
+        if width and height and width > 0 and height > 0:
+            resolution = f"{width}x{height}"
+        refresh_rate = fps if fps and fps > 0 else int(self.config.get("refresh_rate", 60))
+        scale = float(self.config.get("scale", 1.0))
+
+        disabled = [
+            o.name
+            for o in backend.list_outputs()
+            if o.name != backend.virtual_output_name() and not o.enabled
+        ]
+        if not backend.is_active():
+            ok, msg = backend.create_virtual(resolution, refresh_rate, scale)
+            if not ok:
+                return False, msg
+        backend.arrange(disabled)
+        return True, f"Hook created virtual output {backend.virtual_output_name()} ({resolution})."
+
+    def hook_stop(self) -> tuple[bool, str]:
+        backend = self.get_backend()
+        if backend is None or not backend.is_available():
+            return False, self._backend_error_message(backend)
+        ok, msg = backend.destroy_virtual()
+        backend.arrange([])
+        return ok, msg
+
+    def get_status(self) -> dict[str, Any]:
+        host_name = effective_host_name(self.config)
+        backend = self.get_backend()
+        backend_name = backend.name if backend else "unavailable"
+        virtual_output = backend.virtual_output_name() if backend else "Virtual-1"
+        virtual_active = bool(backend and backend.is_available() and backend.is_active())
+
+        physical_displays: list[dict[str, Any]] = []
+        if backend and backend.is_available():
+            for o in backend.list_outputs():
+                if o.name == virtual_output:
+                    continue
+                physical_displays.append({
+                    "name": o.name,
+                    "connected": o.connected,
+                    "enabled": o.enabled,
+                    "priority": o.priority,
+                })
+
+        adapter = create_client_adapter(self.config)
+        client_info = adapter.status()
+
+        return {
+            "host_name": host_name,
+            "display_backend": backend_name,
+            "sunshine_capture": backend.sunshine_capture_hint() if backend else "automatic",
+            "virtual_output": virtual_output,
+            "virtual_active": virtual_active,
+            "resolution": str_field(self.config, "resolution", "1920x1080"),
+            "refresh_rate": int(self.config.get("refresh_rate", 60)),
+            "position": str_field(self.config, "position", "right"),
+            "physical_displays": physical_displays,
+            "client_mode": client_info["mode"],
+            "client_name": client_info["client_name"],
+            "client_host": client_info.get("client_host", ""),
+            "client_service": client_info.get("client_service", ""),
+            "client_online": bool(client_info.get("online", False)),
+            "service_state": client_info.get("service_state", "unknown"),
+            "display_state": client_info.get("display_state", "unknown"),
+        }
+
+    def format_status_text(self, status: dict[str, Any]) -> str:
+        lines = [
+            f"=== Host: {status['host_name']} ({status['display_backend']}) ===",
+        ]
+        if status["virtual_active"]:
+            lines.append(
+                f"Virtual Monitor : ACTIVE ({status['virtual_output']} @ "
+                f"{status['resolution']}@{status['refresh_rate']}Hz, {status['position']})"
+            )
+        else:
+            lines.append("Virtual Monitor : INACTIVE")
+
+        lines.append("Physical Displays:")
+        if status["physical_displays"]:
+            for disp in status["physical_displays"]:
+                conn = "CONNECTED" if disp["connected"] else "DISCONNECTED"
+                state = "ENABLED" if disp["enabled"] else "DISABLED"
+                lines.append(f"  - {disp['name']}: {conn} | {state} | Priority {disp['priority']}")
+        else:
+            lines.append("  (none detected)")
+
+        lines.append("")
+        if status["client_mode"] == "manual":
+            lines.append(f"=== Client: {status['client_name']} (manual) ===")
+            lines.append(f"Status          : {status['display_state']}")
+        elif status["client_mode"] == "command":
+            lines.append(f"=== Client: {status['client_name']} (command) ===")
+            lines.append(f"State           : {status['service_state']} ({status['display_state']})")
+        else:
+            host_label = status["client_host"] or "unconfigured"
+            lines.append(f"=== Client: {status['client_name']} ({host_label}) ===")
+            if not status["client_host"]:
+                lines.append("Status          : NOT CONFIGURED (run 'linux-sidecar init')")
+            elif status["client_online"]:
+                lines.append("SSH Connection  : ONLINE")
+                lines.append(f"Service         : {status['client_service']} ({status['service_state']})")
+                lines.append(f"Client Display  : {status['display_state']}")
+            else:
+                lines.append("SSH Connection  : OFFLINE (unreachable)")
+        return "\n".join(lines)
+
+    def run_doctor(self) -> dict[str, Any]:
+        detected = detect_backend_name()
+        backend = self.get_backend()
+        backend_ok = bool(backend and backend.is_available())
+        missing_backend_tools = backend.missing_requirements() if backend else []
+
+        sunshine_unit = detect_sunshine_service(self.config)
+        sunshine_bin = shutil.which("sunshine")
+
+        tray_binding = "none"
+        try:
+            import gi
+            for ns in ("AyatanaAppIndicator3", "AppIndicator3"):
+                try:
+                    gi.require_version("Gtk", "3.0")
+                    gi.require_version(ns, "0.1")
+                    tray_binding = ns
+                    break
+                except (ImportError, ValueError):
+                    continue
+        except ImportError:
+            pass
+
+        cfg_errors = validate_config(self.config, require_client=False)
+        client_mode = str_field(self.config, "client_mode", "manual")
+        adapter = create_client_adapter(self.config)
+        has_client_target = client_mode != "ssh-systemd" or bool(str_field(self.config, "client_host"))
+        client_status = adapter.status() if has_client_target else {}
+
+        return {
+            "os": platform.platform(),
+            "python": platform.python_version(),
+            "session_type": os.environ.get("XDG_SESSION_TYPE", "unset"),
+            "desktop": os.environ.get("XDG_CURRENT_DESKTOP", "unset"),
+            "detected_backend": detected,
+            "active_backend": backend.name if backend else None,
+            "backend_available": backend_ok,
+            "missing_backend_tools": missing_backend_tools,
+            "recommended_sunshine_capture": backend.sunshine_capture_hint() if backend else "automatic",
+            "sunshine_unit": sunshine_unit,
+            "sunshine_binary": sunshine_bin,
+            "tray_binding": tray_binding,
+            "notify_send": bool(shutil.which("notify-send")),
+            "config_path": str(self.config_path),
+            "config_valid": not cfg_errors,
+            "config_errors": cfg_errors,
+            "client_mode": client_mode,
+            "client_status": client_status,
+        }
+
+    def format_doctor_text(self, report: dict[str, Any]) -> str:
+        lines = [
+            "=== linux-sidecar doctor ===",
+            f"System            : {report['os']} (Python {report['python']})",
+            f"Session / Desktop : {report['session_type']} / {report['desktop']}",
+            f"Detected Backend  : {report['detected_backend'] or 'none'}",
+            f"Selected Backend  : {report['active_backend'] or 'unavailable'} "
+            f"({'OK' if report['backend_available'] else 'MISSING TOOLS'})",
+        ]
+        if report["missing_backend_tools"]:
+            lines.append(f"Missing Tools     : {', '.join(report['missing_backend_tools'])}")
+        sunshine_desc = report["sunshine_unit"] or (
+            f"none (binary: {report['sunshine_binary'] or 'not in PATH'})"
+        )
+        cfg_state = "valid" if report["config_valid"] else "invalid"
+        lines.extend([
+            f"Sunshine Capture  : capture = {report['recommended_sunshine_capture']}",
+            f"Sunshine Service  : {sunshine_desc}",
+            f"Tray Indicator    : {report['tray_binding']}",
+            f"Desktop Notify    : {'notify-send found' if report['notify_send'] else 'not found'}",
+            f"Config File       : {report['config_path']} ({cfg_state})",
+        ])
+        for err in report["config_errors"]:
+            lines.append(f"  Config Error    : {err}")
+        lines.append(f"Client Mode       : {report['client_mode']}")
+        if report["client_status"]:
+            lines.append(f"Client Reachable  : {report['client_status'].get('online')}")
+        return "\n".join(lines)

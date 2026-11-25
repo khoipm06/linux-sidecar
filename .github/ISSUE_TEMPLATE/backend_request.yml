@@ -1,0 +1,19 @@
+name: Display Backend Request
+description: Request support for another Linux Wayland compositor or window manager
+title: "[Backend]: "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: compositor
+    attributes:
+      label: Compositor / Desktop Environment
+      placeholder: e.g. GNOME (Mutter), Niri, Cosmic, River
+    validations:
+      required: true
+  - type: textarea
+    id: cli_docs
+    attributes:
+      label: Virtual display & layout CLI/DBus interfaces
+      description: Links or command examples for creating/removing virtual outputs and positioning monitors in this compositor.
+    validations:
+      required: true
