@@ -225,7 +225,7 @@ def main(argv: list[str] | None = None, default_command: str | None = None) -> i
     if not args.command:
         if default_command:
             args.command = default_command
-        elif invoked_as in ("linux-sidecar-tray", "second-screen-tray"):
+        elif invoked_as == "linux-sidecar-tray":
             args.command = "tray"
 
     if not args.command:

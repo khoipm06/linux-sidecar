@@ -57,7 +57,7 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("capture = wlr", res.stdout)
             self.assertTrue((bin_dir / "linux-sidecar").exists())
-            self.assertTrue((bin_dir / "second-screen").exists())
+            self.assertTrue((bin_dir / "linux-sidecar-tray").exists())
             self.assertTrue((app_dir / "linux-sidecar.desktop").exists())
             self.assertTrue((auto_dir / "linux-sidecar-tray.desktop").exists())
 
@@ -72,7 +72,7 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertIn("0.1.5", ver.stdout)
+            self.assertIn("0.1.6", ver.stdout)
 
     def test_install_client_staged_root_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -96,7 +96,7 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            conf = (root / "etc" / "second-screen-client.conf").read_text(encoding="utf-8")
+            conf = (root / "etc" / "linux-sidecar-client.conf").read_text(encoding="utf-8")
             self.assertIn('SCREEN_OFF_MODE="none"', conf)
             self.assertIn('TTY_DEVICE="/dev/tty2"', conf)
             unit = (root / "etc" / "systemd" / "system" / "moonlight.service").read_text(encoding="utf-8")
@@ -137,7 +137,7 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(sudo_fail.returncode, 0)
-            sudoers_dst = pathlib.Path(tmp) / "stage2" / "etc" / "sudoers.d" / "second-screen-moonlight"
+            sudoers_dst = pathlib.Path(tmp) / "stage2" / "etc" / "sudoers.d" / "linux-sidecar-moonlight"
             self.assertFalse(sudoers_dst.exists())
 
 

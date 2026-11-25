@@ -31,7 +31,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "backend_destroy_cmd": "",
     "sunshine_service": "auto",
     "client_mode": "manual",
-    "client_name": "Second Screen",
+    "client_name": "Remote Display",
     "client_host": "",
     "client_user": "",
     "client_port": 22,
@@ -48,17 +48,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 
 def default_config_path() -> pathlib.Path:
-    for env_var in ("LINUX_SIDECAR_CONFIG", "SECOND_SCREEN_CONFIG"):
-        env_path = os.environ.get(env_var)
-        if env_path:
-            return pathlib.Path(env_path).expanduser()
+    env_path = os.environ.get("LINUX_SIDECAR_CONFIG")
+    if env_path:
+        return pathlib.Path(env_path).expanduser()
     xdg_config = os.environ.get("XDG_CONFIG_HOME")
     base = pathlib.Path(xdg_config).expanduser() if xdg_config else pathlib.Path.home() / ".config"
-    primary = base / "linux-sidecar" / "config.json"
-    legacy = base / "second-screen" / "config.json"
-    if not primary.exists() and legacy.exists():
-        return legacy
-    return primary
+    return base / "linux-sidecar" / "config.json"
 
 
 def str_field(cfg: dict[str, Any], key: str, default: str = "") -> str:
@@ -91,9 +86,6 @@ def normalize_config(raw: dict[str, Any]) -> dict[str, Any]:
     for key, value in raw.items():
         if key in cfg and value is not None:
             cfg[key] = value
-    # Preserve ssh-systemd behavior for configs created before client_mode existed.
-    if raw.get("client_mode") is None and str_field(cfg, "client_host"):
-        cfg["client_mode"] = "ssh-systemd"
     return cfg
 
 

@@ -2,14 +2,14 @@
 set -euo pipefail
 shopt -s nullglob
 
-CLIENT_CONF="${SECOND_SCREEN_CLIENT_CONF:-/etc/second-screen-client.conf}"
+CLIENT_CONF="${LINUX_SIDECAR_CLIENT_CONF:-/etc/linux-sidecar-client.conf}"
 if [[ -r "$CLIENT_CONF" ]]; then
     # shellcheck source=/dev/null
     source "$CLIENT_CONF"
 fi
 
 SYSFS_ROOT="${SYSFS_ROOT:-/sys}"
-STATE_DIR="${STATE_DIR:-/run/second-screen}"
+STATE_DIR="${STATE_DIR:-/run/linux-sidecar}"
 DRM_CONNECTOR="${DRM_CONNECTOR:-auto}"
 BACKLIGHT_DEVICE="${BACKLIGHT_DEVICE:-auto}"
 SCREEN_OFF_MODE="${SCREEN_OFF_MODE:-drm}"

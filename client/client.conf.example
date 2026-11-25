@@ -1,4 +1,4 @@
-# /etc/second-screen-client.conf
+# /etc/linux-sidecar-client.conf
 # Configuration for /usr/local/bin/screen-on and /usr/local/bin/screen-off.
 
 # DRM connector under /sys/class/drm/ (e.g. <drm-connector>), or "auto".

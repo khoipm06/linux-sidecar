@@ -141,8 +141,8 @@ class SshSystemdClientAdapter(ClientAdapter):
 
             drm_snippet = (
                 'drm_st=unknown; drm_dpms=unknown; drm_c=""; '
-                'if [ -r /run/second-screen/drm_connector ]; then '
-                'saved_c=$(cat /run/second-screen/drm_connector 2>/dev/null || true); '
+                'if [ -r /run/linux-sidecar/drm_connector ]; then '
+                'saved_c=$(cat /run/linux-sidecar/drm_connector 2>/dev/null || true); '
                 'case "$saved_c" in ""|*/*) ;; *) '
                 'if [ -r "/sys/class/drm/$saved_c/status" ]; then '
                 'drm_c="/sys/class/drm/$saved_c"; fi ;; esac; '

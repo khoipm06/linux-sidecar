@@ -45,7 +45,7 @@ class ClientScreenScriptsTests(unittest.TestCase):
             "PATH": f"{paths['bin']}:{env.get('PATH', '')}",
             "SYSFS_ROOT": str(paths["sysfs"]),
             "STATE_DIR": str(paths["state"]),
-            "SECOND_SCREEN_CLIENT_CONF": str(paths["state"] / "nonexistent.conf"),
+            "LINUX_SIDECAR_CLIENT_CONF": str(paths["state"] / "nonexistent.conf"),
             "WAIT_FOR_CONNECT": "false",
             "RESTORE_GETTY": "false",
             "TTY_DEVICE": "/dev/null",

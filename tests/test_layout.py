@@ -78,9 +78,9 @@ class LayoutMathTests(unittest.TestCase):
 
 
 class ConfigValidationTests(unittest.TestCase):
-    def test_legacy_ssh_inference_and_null_handling(self) -> None:
+    def test_null_config_fields_use_defaults(self) -> None:
         cfg = normalize_config({"client_host": "192.168.1.50", "client_user": None, "use_sudo": True})
-        self.assertEqual(cfg["client_mode"], "ssh-systemd")
+        self.assertEqual(cfg["client_mode"], "manual")
         self.assertEqual(cfg["client_user"], "")
 
         manual_cfg = normalize_config({"client_host": None, "client_mode": None})
@@ -114,27 +114,20 @@ class ConfigValidationTests(unittest.TestCase):
             p.write_text("{broken", encoding="utf-8")
             self.assertEqual(load_config(p), DEFAULT_CONFIG)
 
-    def test_default_config_path_prefers_new_and_falls_back_to_legacy(self) -> None:
+    def test_default_config_path_respects_xdg_and_env(self) -> None:
         import os
         import tempfile
         from unittest.mock import patch
 
         with tempfile.TemporaryDirectory() as tmp:
             xdg = pathlib.Path(tmp)
-            legacy = xdg / "second-screen" / "config.json"
-            legacy.parent.mkdir(parents=True)
-            legacy.write_text("{}", encoding="utf-8")
-            env = {
-                k: v for k, v in os.environ.items()
-                if k not in ("LINUX_SIDECAR_CONFIG", "SECOND_SCREEN_CONFIG")
-            }
+            env = {k: v for k, v in os.environ.items() if k != "LINUX_SIDECAR_CONFIG"}
             env["XDG_CONFIG_HOME"] = str(xdg)
             with patch.dict(os.environ, env, clear=True):
-                self.assertEqual(default_config_path(), legacy)
-                primary = xdg / "linux-sidecar" / "config.json"
-                primary.parent.mkdir(parents=True)
-                primary.write_text("{}", encoding="utf-8")
-                self.assertEqual(default_config_path(), primary)
+                self.assertEqual(default_config_path(), xdg / "linux-sidecar" / "config.json")
+                override = xdg / "custom.json"
+                with patch.dict(os.environ, {"LINUX_SIDECAR_CONFIG": str(override)}):
+                    self.assertEqual(default_config_path(), override)
 
 
 if __name__ == "__main__":

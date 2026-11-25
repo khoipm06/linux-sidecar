@@ -169,8 +169,6 @@ EOF
 PKG_DST="$LIB_DIR/src"
 TARGET_BIN="$BIN_DIR/linux-sidecar"
 TARGET_TRAY_BIN="$BIN_DIR/linux-sidecar-tray"
-LEGACY_BIN="$BIN_DIR/second-screen"
-LEGACY_TRAY_BIN="$BIN_DIR/second-screen-tray"
 TARGET_CONFIG="$CONFIG_DIR/config.json"
 
 if [[ "$DRY_RUN" == true ]]; then
@@ -183,8 +181,6 @@ fi
 
 write_launcher "$TARGET_BIN" "main" "$PKG_DST"
 write_launcher "$TARGET_TRAY_BIN" "main_tray" "$PKG_DST"
-write_launcher "$LEGACY_BIN" "main" "$PKG_DST"
-write_launcher "$LEGACY_TRAY_BIN" "main_tray" "$PKG_DST"
 
 INIT_ARGS=(--config "$TARGET_CONFIG" init)
 [[ -n "$DISPLAY_BACKEND" ]] && INIT_ARGS+=(--display-backend "$DISPLAY_BACKEND")

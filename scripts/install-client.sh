@@ -50,9 +50,9 @@ Options:
   --screen-off-mode MODE      'drm', 'backlight', or 'none' (default: drm)
   --restore-brightness VAL    'auto', percent like '75%', or raw integer (default: auto)
   --restore-getty BOOL        'true' or 'false' (default: true)
-  --install-sudoers           Install least-privilege /etc/sudoers.d/second-screen-moonlight
+  --install-sudoers           Install least-privilege /etc/sudoers.d/linux-sidecar-moonlight
   --enable-boot-screen-off    Install headless-screen-off.service (powers off panel on boot)
-  --force-conf                Overwrite existing /etc/second-screen-client.conf
+  --force-conf                Overwrite existing /etc/linux-sidecar-client.conf
   --no-systemctl-reload       Skip systemctl daemon-reload / enable calls
   --non-interactive           Do not prompt for missing values
   --dry-run                   Print actions without writing files
@@ -213,10 +213,10 @@ install_script() {
 install_script "$REPO_ROOT/client/screen-on"  "$ROOT_DIR/usr/local/bin/screen-on"
 install_script "$REPO_ROOT/client/screen-off" "$ROOT_DIR/usr/local/bin/screen-off"
 
-CONF_DST="$ROOT_DIR/etc/second-screen-client.conf"
+CONF_DST="$ROOT_DIR/etc/linux-sidecar-client.conf"
 if [[ "$FORCE_CONF" == true || ! -e "$CONF_DST" ]]; then
     CONF_CONTENT="$(cat <<EOF
-# /etc/second-screen-client.conf
+# /etc/linux-sidecar-client.conf
 DRM_CONNECTOR="$DRM_CONNECTOR"
 BACKLIGHT_DEVICE="$BACKLIGHT_DEVICE"
 SCREEN_OFF_MODE="$SCREEN_OFF_MODE"
@@ -249,7 +249,7 @@ if [[ "$INSTALL_SUDOERS" == true ]]; then
     SUDOERS_CONTENT="${SUDOERS_CONTENT//\{\{CLIENT_USER\}\}/$CLIENT_USER}"
     SUDOERS_CONTENT="${SUDOERS_CONTENT//\{\{SYSTEMCTL_BIN\}\}/$SYSTEMCTL_BIN}"
     SUDOERS_CONTENT="${SUDOERS_CONTENT//\{\{SERVICE_NAME\}\}/$SERVICE_NAME}"
-    SUDOERS_DST="$ROOT_DIR/etc/sudoers.d/second-screen-moonlight"
+    SUDOERS_DST="$ROOT_DIR/etc/sudoers.d/linux-sidecar-moonlight"
 
     if [[ "$DRY_RUN" == true ]]; then
         echo "[dry-run] validate and write (0440) $SUDOERS_DST"

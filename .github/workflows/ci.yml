@@ -24,7 +24,6 @@ jobs:
           python3 -m pip install --no-deps .
           linux-sidecar --version
           linux-sidecar --help >/dev/null
-          second-screen --version
 
   lint:
     runs-on: ubuntu-latest

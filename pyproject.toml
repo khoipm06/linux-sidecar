@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-sidecar"
-version = "0.1.5"
+version = "0.1.6"
 description = "Turn any tablet, laptop, or spare PC into a wireless extended display for Linux using virtual monitors, Sunshine, and Moonlight."
 readme = "README.md"
 license = { text = "MIT" }
@@ -49,8 +49,6 @@ Issues = "https://github.com/khoipm06/linux-sidecar/issues"
 [project.scripts]
 linux-sidecar = "linux_sidecar.cli:main"
 linux-sidecar-tray = "linux_sidecar.cli:main_tray"
-second-screen = "linux_sidecar.cli:main"
-second-screen-tray = "linux_sidecar.cli:main_tray"
 
 [tool.setuptools.packages.find]
 where = ["src"]

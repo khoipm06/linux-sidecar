@@ -119,7 +119,7 @@ class TrayTests(unittest.TestCase):
                     "resolution": "1920x1080",
                     "refresh_rate": 60,
                     "client_mode": "manual",
-                    "client_name": "Second Screen",
+                    "client_name": "Remote Display",
                     "client_host": "",
                     "client_online": True,
                     "service_state": "manual",

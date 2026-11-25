@@ -7,7 +7,7 @@
 
 Turn any tablet, laptop, phone, handheld, or spare PC into a **wireless extended display for Linux** — an open-source alternative to Apple Sidecar and Spacedesk built on virtual monitors, [Sunshine](https://github.com/LizardByte/Sunshine), and [Moonlight](https://github.com/moonlight-stream).
 
-- **On-demand virtual monitor:** Dynamically spawns and places a virtual output (`right`, `left`, `above`, `below`) with automatic HiDPI scaling and rotation handling, then tears it down cleanly when done.
+- **On-demand virtual monitor:** Dynamically spawns and places a virtual output (`right`, `left`, `above`, `below`) with automatic HiDPI scaling and rotation handling, then removes it on disconnect.
 - **Works with any Moonlight client:** Stream to an iPad, Android tablet, Steam Deck, Windows/macOS laptop, another Linux desktop, or a dedicated headless Linux KMS/EGLFS kiosk.
 - **Multi-compositor support:** Auto-detects KDE Plasma Wayland, Hyprland, Sway, X11 (`xrandr`), or user-defined hooks (`custom`).
 - **Zero Python dependencies:** Stdlib-only CLI and controller; optional GTK3 system tray indicator (`AyatanaAppIndicator3` or `AppIndicator3`).
@@ -18,21 +18,23 @@ Turn any tablet, laptop, phone, handheld, or spare PC into a **wireless extended
 
 ### Host (Linux Desktop / Workstation)
 
-| Display Server / Compositor | Virtual Monitor Mechanism | Layout Tool | Sunshine `capture` | Verification Status |
+| Display Server / Compositor | Virtual Monitor Mechanism | Layout Tool | Sunshine `capture` | Status |
 |---|---|---|---|---|
-| **KDE Plasma 6 Wayland** | `krfb-virtualmonitor` | `kscreen-doctor` | `kwin` | Hardware-verified |
-| **Hyprland** | `hyprctl output create headless` | `hyprctl keyword monitor` | `wlr` | Automated-test verified (experimental) |
-| **Sway (wlroots)** | `swaymsg create_output` | `swaymsg output ...` | `wlr` | Automated-test verified (experimental) |
-| **X11 / Xorg** *(XFCE, i3, Cinnamon, MATE, etc.)* | `xrandr` + `cvt` on `VIRTUAL*` / dummy output | `xrandr` | `x11` | Automated-test verified (experimental) |
-| **Custom / GNOME Wayland / VKMS** | User hook (`backend_create_cmd`) | User hook | `automatic` | Automated-test verified (experimental) |
+| **KDE Plasma 6 Wayland** | `krfb-virtualmonitor` | `kscreen-doctor` | `kwin` | Supported |
+| **Hyprland** | `hyprctl output create headless` | `hyprctl keyword monitor` | `wlr` | Experimental |
+| **Sway (wlroots)** | `swaymsg create_output` | `swaymsg output ...` | `wlr` | Experimental |
+| **X11 / Xorg** *(XFCE, i3, Cinnamon, MATE, etc.)* | `xrandr` + `cvt` on `VIRTUAL*` / dummy output | `xrandr` | `x11` | Experimental |
+| **Custom / GNOME Wayland / VKMS** | User hook (`backend_create_cmd`) | User hook | `automatic` | Experimental |
+
+*Support note: `kde-wayland` and the optional `ssh-systemd` headless client path are verified on physical hardware; `hyprland`, `sway`, `x11`, `custom`, and `command` are verified against automated CLI/unit test harnesses and marked experimental pending community hardware reports.*
 
 ### Client (Receiving Device)
 
-| Client Mode | Target Devices | How It Works | Verification Status |
+| Client Mode | Target Devices | How It Works | Status |
 |---|---|---|---|
-| **`manual`** *(default)* | Android, iPadOS, Steam Deck, Windows, macOS, Desktop Linux | Host starts virtual display + Sunshine; open Moonlight on any device and connect. | Standard Sunshine/Moonlight flow |
-| **`ssh-systemd`** *(optional)* | Headless Linux laptop / mini-PC / SBC | Host triggers `systemctl start/stop` over SSH; Moonlight runs on KMS/DRM (`eglfs`) without X11/Wayland, and powers off the panel when idle. | Hardware-verified |
-| **`command`** *(optional)* | Non-systemd distros, ADB, Wake-on-LAN | Runs user-configured shell hooks for `start`, `stop`, and `status`. | Automated-test verified |
+| **`manual`** *(default)* | Android, iPadOS, Steam Deck, Windows, macOS, Desktop Linux | Host starts virtual display + Sunshine; open Moonlight on any device and connect. | Supported |
+| **`ssh-systemd`** *(optional)* | Headless Linux laptop / mini-PC / SBC | Host triggers `systemctl start/stop` over SSH; Moonlight runs on KMS/DRM (`eglfs`) without X11/Wayland, and powers off the panel when idle. | Supported |
+| **`command`** *(optional)* | Non-systemd distros, ADB, Wake-on-LAN | Runs user-configured shell hooks for `start`, `stop`, and `status`. | Experimental |
 
 ---
 
@@ -66,7 +68,7 @@ flowchart LR
 
 Choose **one** installation method:
 
-**Option A — `uv` or `pipx` (recommended):**
+**Option A — `uv` or `pipx`:**
 ```bash
 uv tool install git+https://github.com/khoipm06/linux-sidecar.git
 # or: pipx install git+https://github.com/khoipm06/linux-sidecar.git
@@ -120,7 +122,7 @@ global_prep_cmd = [{"do": "~/.config/sunshine/start-virtual.sh", "undo": "~/.con
 3. Run `linux-sidecar off` when finished.
 
 #### Path B: Dedicated Headless Linux Kiosk (`ssh-systemd` mode — optional)
-Use this to turn a spare Linux laptop or mini-PC into a zero-DE, push-button wireless monitor that blanks its screen completely when disconnected.
+Use this to turn a spare Linux laptop or mini-PC into a zero-DE, push-button wireless monitor that blanks its screen when disconnected.
 
 On the **client** machine (requires `moonlight-qt`, `openssh`, `kbd`, `sudo`, and hardware video decode drivers):
 
@@ -157,13 +159,11 @@ linux-sidecar init               # Run interactive setup wizard or update flags
 linux-sidecar tray               # Launch GTK3 system tray indicator (or linux-sidecar-tray)
 ```
 
-*(Backward-compatible CLI aliases `second-screen` and `second-screen-tray` are also installed.)*
-
 ---
 
 ## Configuration Reference
 
-Stored at `$XDG_CONFIG_HOME/linux-sidecar/config.json` (or legacy `$XDG_CONFIG_HOME/second-screen/config.json` if present; override with `--config PATH` or `LINUX_SIDECAR_CONFIG`):
+Stored at `$XDG_CONFIG_HOME/linux-sidecar/config.json` (override with `--config PATH` or `LINUX_SIDECAR_CONFIG`):
 
 | Key | Default | Description |
 |---|---|---|
@@ -181,7 +181,7 @@ Stored at `$XDG_CONFIG_HOME/linux-sidecar/config.json` (or legacy `$XDG_CONFIG_H
 | `backend_destroy_cmd` | `""` | Shell command to remove virtual output (`custom` backend) |
 | `sunshine_service` | `"auto"` | Host Sunshine user unit, `"auto"`, or `"none"` |
 | `client_mode` | `"manual"` | `manual`, `ssh-systemd`, or `command` |
-| `client_name` | `"Second Screen"` | Display label for client |
+| `client_name` | `"Remote Display"` | Display label for client |
 | `client_host` | `""` | Client IP or hostname (`ssh-systemd` mode) |
 | `client_user` | `""` | Client SSH username; defaults to current user |
 | `client_port` | `22` | Client SSH port |
@@ -202,7 +202,7 @@ Stored at `$XDG_CONFIG_HOME/linux-sidecar/config.json` (or legacy `$XDG_CONFIG_H
 On a Linux client running `getty@tty1` over the kernel framebuffer console (`fbcon`), two separate mechanisms govern whether the screen stays off or wakes on a keypress:
 
 1. **Kernel VT console blanking (`consoleblank`):** Linux blanks idle virtual consoles after `/sys/module/kernel/parameters/consoleblank` seconds (often `600` or `900` seconds). Pressing any key triggers `unblank_screen()`, restoring DPMS On and resetting backlight power (`bl_power=0`).
-2. **DRM connector force-off vs. backlight-only off (`SCREEN_OFF_MODE` in `/etc/second-screen-client.conf`):**
+2. **DRM connector force-off vs. backlight-only off (`SCREEN_OFF_MODE` in `/etc/linux-sidecar-client.conf`):**
    - **`drm` (default):** Writes `off` to `/sys/class/drm/<connector>/status` (`DRM_FORCE_OFF`) and `4` to `bl_power`. Keypresses do not wake the panel; `screen-on` writes `detect` back to `status` when a stream starts.
    - **`backlight`:** Writes `4` to `bl_power` only, keeping local emergency TTY access on keypress. Set a shorter kernel parameter such as `consoleblank=60` in your bootloader if you want faster automatic idle blanking.
    - **`none`:** Skips sysfs power manipulation (recommended for external monitors or TVs that sleep on signal loss).
@@ -213,7 +213,7 @@ On a Linux client running `getty@tty1` over the kernel framebuffer console (`fbc
 
 - **`linux-sidecar doctor` reports missing tools or unsupported backend:** Install the required compositor tool or switch to `display_backend = "custom"` with your own virtual display script (for example `vkms` or a Mutter screencast helper).
 - **`sudo: a password is required` in `ssh-systemd` mode:** Run `install-client.sh --install-sudoers` on the client, or set `"use_sudo": false` if connecting as root.
-- **Moonlight logs `No connected display` on the client:** Inspect `/sys/class/drm/` on the client and set `DRM_CONNECTOR="<connector-name>"` in `/etc/second-screen-client.conf` if auto-detection chooses an unused port.
+- **Moonlight logs `No connected display` on the client:** Inspect `/sys/class/drm/` on the client and set `DRM_CONNECTOR="<connector-name>"` in `/etc/linux-sidecar-client.conf` if auto-detection chooses an unused port.
 - **Excessive SSH logs when the tray runs:** Set `"poll_interval_sec": 0` (manual refresh) or a higher interval in `config.json`.
 - **Virtual monitor overlaps or shifts physical monitors:** Run `linux-sidecar off` to remove the virtual monitor and normalize physical display coordinates back to `(0, 0)`.
 

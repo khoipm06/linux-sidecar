@@ -118,7 +118,7 @@ class SidecarController:
         if client_ok:
             msg = (
                 f"Extended display active ({backend.virtual_output_name()} @ "
-                f"{resolution}Hz={refresh_rate}, {backend.name})."
+                f"{resolution}@{refresh_rate}Hz, {backend.name})."
             )
             if adapter.mode == "manual":
                 msg = f"Extended display ready ({backend.virtual_output_name()} @ {resolution}). {client_msg}"
