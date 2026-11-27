@@ -10,6 +10,7 @@ LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/linux-sidecar"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/linux-sidecar"
 APPLICATIONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 AUTOSTART_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+ICONS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons"
 SUNSHINE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sunshine"
 
 DISPLAY_BACKEND=""
@@ -27,6 +28,7 @@ CLIENT_SERVICE=""
 SUNSHINE_SERVICE=""
 POLL_INTERVAL=""
 NO_SUDO=false
+DISABLE_CLIENT_INPUT=false
 
 INSTALL_DESKTOP=true
 INSTALL_AUTOSTART=true
@@ -46,6 +48,7 @@ Options:
   --config-dir DIR            Config directory (default: ~/.config/linux-sidecar)
   --applications-dir DIR      Desktop entries directory (default: ~/.local/share/applications)
   --autostart-dir DIR         Autostart entries directory (default: ~/.config/autostart)
+  --icons-dir DIR             Icon theme root directory (default: ~/.local/share/icons)
   --sunshine-dir DIR          Sunshine config directory (default: ~/.config/sunshine)
   --display-backend NAME      Backend: auto|kde-wayland|hyprland|sway|x11|custom
   --client-mode MODE          Client mode: manual|ssh-systemd|command
@@ -62,6 +65,7 @@ Options:
   --sunshine-service UNIT     Sunshine user unit, 'auto', or 'none'
   --poll-interval SEC         Tray poll interval in seconds (0 disables)
   --no-sudo                   Do not prefix remote systemctl commands with sudo
+  --disable-client-input      Disable client keyboard, mouse, and gamepad input (display-only)
   --install-sunshine-scripts  Install start-virtual.sh and stop-virtual.sh to --sunshine-dir
   --no-desktop                Skip installing application .desktop launcher
   --no-autostart              Skip installing autostart .desktop entry
@@ -95,6 +99,7 @@ while [[ $# -gt 0 ]]; do
         --config-dir) require_arg "$1" "$#"; CONFIG_DIR="$2"; shift 2 ;;
         --applications-dir) require_arg "$1" "$#"; APPLICATIONS_DIR="$2"; shift 2 ;;
         --autostart-dir) require_arg "$1" "$#"; AUTOSTART_DIR="$2"; shift 2 ;;
+        --icons-dir) require_arg "$1" "$#"; ICONS_DIR="$2"; shift 2 ;;
         --sunshine-dir) require_arg "$1" "$#"; SUNSHINE_DIR="$2"; shift 2 ;;
         --display-backend) require_arg "$1" "$#"; DISPLAY_BACKEND="$2"; shift 2 ;;
         --client-mode) require_arg "$1" "$#"; CLIENT_MODE="$2"; shift 2 ;;
@@ -111,6 +116,7 @@ while [[ $# -gt 0 ]]; do
         --sunshine-service) require_arg "$1" "$#"; SUNSHINE_SERVICE="$2"; shift 2 ;;
         --poll-interval) require_arg "$1" "$#"; POLL_INTERVAL="$2"; shift 2 ;;
         --no-sudo) NO_SUDO=true; shift ;;
+        --disable-client-input) DISABLE_CLIENT_INPUT=true; shift ;;
         --install-sunshine-scripts) INSTALL_SUNSHINE_SCRIPTS=true; shift ;;
         --no-desktop) INSTALL_DESKTOP=false; shift ;;
         --no-autostart) INSTALL_AUTOSTART=false; shift ;;
@@ -126,6 +132,7 @@ LIB_DIR="$(to_abs_path "$LIB_DIR")"
 CONFIG_DIR="$(to_abs_path "$CONFIG_DIR")"
 APPLICATIONS_DIR="$(to_abs_path "$APPLICATIONS_DIR")"
 AUTOSTART_DIR="$(to_abs_path "$AUTOSTART_DIR")"
+ICONS_DIR="$(to_abs_path "$ICONS_DIR")"
 SUNSHINE_DIR="$(to_abs_path "$SUNSHINE_DIR")"
 
 render_template() {
@@ -198,6 +205,7 @@ INIT_ARGS=(--config "$TARGET_CONFIG" init)
 [[ -n "$SUNSHINE_SERVICE" ]] && INIT_ARGS+=(--sunshine-service "$SUNSHINE_SERVICE")
 [[ -n "$POLL_INTERVAL" ]] && INIT_ARGS+=(--poll-interval "$POLL_INTERVAL")
 [[ "$NO_SUDO" == true ]] && INIT_ARGS+=(--no-sudo)
+[[ "$DISABLE_CLIENT_INPUT" == true ]] && INIT_ARGS+=(--disable-client-input)
 
 if [[ "$DRY_RUN" == true ]]; then
     echo "[dry-run] $TARGET_BIN ${INIT_ARGS[*]}"
@@ -206,6 +214,24 @@ else
         "$TARGET_BIN" "${INIT_ARGS[@]}" < /dev/null
     else
         "$TARGET_BIN" "${INIT_ARGS[@]}"
+    fi
+fi
+
+if [[ "$INSTALL_DESKTOP" == true || "$INSTALL_AUTOSTART" == true ]]; then
+    ICON_DST_DIR="$ICONS_DIR/hicolor/scalable/apps"
+    for icon_name in linux-sidecar.svg linux-sidecar-inactive.svg; do
+        icon_src="$REPO_ROOT/src/linux_sidecar/assets/$icon_name"
+        if [[ -f "$icon_src" ]]; then
+            if [[ "$DRY_RUN" == true ]]; then
+                echo "[dry-run] install -m 0644 $icon_src $ICON_DST_DIR/$icon_name"
+            else
+                mkdir -p "$ICON_DST_DIR"
+                install -m 0644 "$icon_src" "$ICON_DST_DIR/$icon_name"
+            fi
+        fi
+    done
+    if [[ "$DRY_RUN" == false ]] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t "$ICONS_DIR/hicolor" 2>/dev/null || true
     fi
 fi
 

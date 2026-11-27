@@ -173,6 +173,131 @@ fi
             self.assertIn("keyword monitor HEADLESS-1,1280x720@60,0x0,1.0", logged)
             self.assertIn("output remove HEADLESS-1", logged)
 
+    def test_hyprland_arrange_preserves_refresh_rate_and_transform(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            log = tmp_path / "calls.log"
+            monitors_json = (
+                '[{"name":"DP-1","x":0,"y":0,"width":2560,"height":1440,"refreshRate":144.0,'
+                '"scale":1.0,"transform":1,"disabled":false},'
+                '{"name":"HEADLESS-1","x":0,"y":0,"width":1920,"height":1080,"refreshRate":60.0,'
+                '"scale":1.0,"transform":0,"disabled":false}]'
+            )
+            write_exec(
+                bin_dir,
+                "hyprctl",
+                f"""
+echo "hyprctl $*" >> "{log}"
+if [[ "${{1:-}}" == "-j" && "${{2:-}}" == "monitors" ]]; then
+  echo '{monitors_json}'
+  exit 0
+fi
+""",
+            )
+            cfg = DEFAULT_CONFIG.copy()
+            cfg.update({
+                "display_backend": "hyprland",
+                "resolution": "1920x1080",
+                "refresh_rate": 60,
+                "position": "left",
+            })
+            with patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+                backend = create_backend(cfg)
+                self.assertTrue(backend.arrange([]))
+            logged = log.read_text(encoding="utf-8")
+            self.assertIn("keyword monitor DP-1,2560x1440@144.00,1920x0,1.0,transform,1", logged)
+            # arrange() should query monitors only once.
+            self.assertEqual(logged.count("hyprctl -j monitors"), 1)
+
+    def test_hyprland_and_sway_arrange_preserve_active_virtual_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            hypr_log = tmp_path / "hypr.log"
+            sway_log = tmp_path / "sway.log"
+
+            hypr_json = (
+                '[{"name":"DP-1","x":0,"y":0,"width":1920,"height":1080,"refreshRate":60.0,'
+                '"scale":1.0,"transform":0,"disabled":false},'
+                '{"name":"HEADLESS-1","x":0,"y":0,"width":2560,"height":1600,"refreshRate":120.0,'
+                '"scale":1.5,"transform":0,"disabled":false}]'
+            )
+            write_exec(
+                bin_dir,
+                "hyprctl",
+                f"""
+echo "hyprctl $*" >> "{hypr_log}"
+if [[ "${{1:-}}" == "-j" && "${{2:-}}" == "monitors" ]]; then
+  echo '{hypr_json}'
+  exit 0
+fi
+""",
+            )
+
+            sway_json = (
+                '[{"name":"DP-1","active":true,"scale":1.0,"transform":"normal",'
+                '"rect":{"x":0,"y":0,"width":1920,"height":1080},'
+                '"current_mode":{"width":1920,"height":1080,"refresh":60000}},'
+                '{"name":"HEADLESS-1","active":true,"scale":1.5,"transform":"normal",'
+                '"rect":{"x":0,"y":0,"width":1707,"height":1067},'
+                '"current_mode":{"width":2560,"height":1600,"refresh":120000}}]'
+            )
+            write_exec(
+                bin_dir,
+                "swaymsg",
+                f"""
+echo "swaymsg $*" >> "{sway_log}"
+if [[ "${{1:-}}" == "-t" && "${{2:-}}" == "get_outputs" ]]; then
+  echo '{sway_json}'
+  exit 0
+fi
+""",
+            )
+
+            with patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+                cfg_h = DEFAULT_CONFIG.copy()
+                cfg_h.update({
+                    "display_backend": "hyprland",
+                    "resolution": "1920x1080",
+                    "refresh_rate": 60,
+                    "position": "right",
+                })
+                self.assertTrue(create_backend(cfg_h).arrange([]))
+
+                cfg_s = DEFAULT_CONFIG.copy()
+                cfg_s.update({
+                    "display_backend": "sway",
+                    "resolution": "1920x1080",
+                    "refresh_rate": 60,
+                    "position": "right",
+                })
+                self.assertTrue(create_backend(cfg_s).arrange([]))
+
+            self.assertIn(
+                "keyword monitor HEADLESS-1,2560x1600@120,1920x0,1.5",
+                hypr_log.read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "swaymsg output HEADLESS-1 mode 2560x1600@120Hz pos 1920 0 scale 1.5 enable",
+                sway_log.read_text(encoding="utf-8"),
+            )
+
+    def test_kde_destroy_virtual_reports_failure_when_output_persists(self) -> None:
+        cfg = DEFAULT_CONFIG.copy()
+        cfg["display_backend"] = "kde-wayland"
+        backend = create_backend(cfg)
+        with (
+            patch("subprocess.run"),
+            patch("time.sleep"),
+            patch.object(backend, "is_virtual_present", return_value=True),
+        ):
+            ok, msg = backend.destroy_virtual()
+        self.assertFalse(ok)
+        self.assertIn("still present", msg)
+
     def test_sway_backend_create_arrange_destroy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = pathlib.Path(tmp)
@@ -184,13 +309,16 @@ fi
 
             sway_with_hl = (
                 '[{"name":"DP-1","active":true,"scale":1.0,"transform":"normal",'
-                '"rect":{"x":0,"y":0,"width":1920,"height":1080},"current_mode":{"width":1920,"height":1080}},'
+                '"rect":{"x":0,"y":0,"width":1920,"height":1080},'
+                '"current_mode":{"width":1920,"height":1080}},'
                 '{"name":"HEADLESS-1","active":true,"scale":1.0,"transform":"normal",'
-                '"rect":{"x":0,"y":0,"width":1280,"height":720},"current_mode":{"width":1280,"height":720}}]'
+                '"rect":{"x":0,"y":0,"width":1280,"height":720},'
+                '"current_mode":{"width":1280,"height":720}}]'
             )
             sway_no_hl = (
                 '[{"name":"DP-1","active":true,"scale":1.0,"transform":"normal",'
-                '"rect":{"x":0,"y":0,"width":1920,"height":1080},"current_mode":{"width":1920,"height":1080}}]'
+                '"rect":{"x":0,"y":0,"width":1920,"height":1080},'
+                '"current_mode":{"width":1920,"height":1080}}]'
             )
             write_exec(
                 bin_dir,

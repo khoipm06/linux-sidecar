@@ -225,6 +225,38 @@ echo "systemctl $*" >> "{log_file}"
         parsed["moonlight_streaming"] = "1"
         self.assertEqual(format_service_state(parsed), "active (streaming, 3 sockets)")
 
+        # Historical connection error must not mask an active live stream.
+        parsed["moonlight_error"] = "Connection timed out"
+        self.assertEqual(format_service_state(parsed), "active (streaming, 3 sockets)")
+
+    def test_hook_start_reads_sunshine_env_vars_and_empty_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir, state_dir, log_file = self._setup_fake_kde_host(root)
+            cfg_path = root / "config.json"
+            cfg_path.write_text(json.dumps({"display_backend": "kde-wayland"}), encoding="utf-8")
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "XDG_CURRENT_DESKTOP": "KDE",
+                "SUNSHINE_CLIENT_WIDTH": "1600",
+                "SUNSHINE_CLIENT_HEIGHT": "900",
+                "SUNSHINE_CLIENT_FPS": "60",
+            }
+            rc, _, err = self._run_cli(["--config", str(cfg_path), "hook", "start"], env)
+            self.assertEqual(rc, 0, err)
+            self.assertTrue((state_dir / "virtual").exists())
+            self.assertIn("--resolution 1600x900", log_file.read_text(encoding="utf-8"))
+
+            rc_stop, _, _ = self._run_cli(["--config", str(cfg_path), "hook", "stop"], env)
+            self.assertEqual(rc_stop, 0)
+
+            rc_empty, _, err_empty = self._run_cli(
+                ["--config", str(cfg_path), "hook", "start", "--width", "", "--height", "", "--fps", ""],
+                env,
+            )
+            self.assertEqual(rc_empty, 0, err_empty)
+
 
 if __name__ == "__main__":
     unittest.main()

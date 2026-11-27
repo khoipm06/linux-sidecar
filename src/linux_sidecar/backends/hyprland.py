@@ -42,12 +42,8 @@ class HyprlandBackend(DisplayBackend):
         data = json.loads(res.stdout)
         return data if isinstance(data, list) else []
 
-    def list_outputs(self) -> list[DisplayOutput]:
+    def _parse_monitors(self, monitors: list[dict]) -> list[DisplayOutput]:
         outputs: list[DisplayOutput] = []
-        try:
-            monitors = self._query_monitors()
-        except Exception:
-            return outputs
         for idx, mon in enumerate(monitors, start=1):
             name = mon.get("name")
             if not name:
@@ -67,6 +63,13 @@ class HyprlandBackend(DisplayBackend):
                 )
             )
         return outputs
+
+    def list_outputs(self) -> list[DisplayOutput]:
+        try:
+            monitors = self._query_monitors()
+        except Exception:
+            return []
+        return self._parse_monitors(monitors)
 
     def is_virtual_present(self) -> bool:
         target = self.virtual_output_name()
@@ -126,7 +129,9 @@ class HyprlandBackend(DisplayBackend):
 
     def arrange(self, disabled_names: list[str] | None = None) -> bool:
         try:
-            outputs = self.list_outputs()
+            raw_monitors = self._query_monitors()
+            raw_by_name = {str(m.get("name")): m for m in raw_monitors if m.get("name")}
+            outputs = self._parse_monitors(raw_monitors)
             target = self.virtual_output_name()
             res_str = str_field(self.config, "resolution", "1920x1080")
             fps = int(self.config.get("refresh_rate", 60))
@@ -150,12 +155,21 @@ class HyprlandBackend(DisplayBackend):
                 )
             for name, (px, py) in plan.physical_positions.items():
                 out = by_name[name]
+                raw = raw_by_name.get(name, {})
+                mode_spec = f"{out.width}x{out.height}"
+                raw_rate = raw.get("refreshRate")
+                if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool) and raw_rate > 0:
+                    mode_spec = f"{mode_spec}@{raw_rate:.2f}"
+                mon_spec = f"{name},{mode_spec},{px}x{py},{out.scale}"
+                raw_transform = int(raw.get("transform", 0) or 0)
+                if raw_transform:
+                    mon_spec = f"{mon_spec},transform,{raw_transform}"
                 subprocess.run(
                     [
                         "hyprctl",
                         "keyword",
                         "monitor",
-                        f"{name},{out.width}x{out.height},{px}x{py},{out.scale}",
+                        mon_spec,
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -163,13 +177,28 @@ class HyprlandBackend(DisplayBackend):
                 )
             if plan.virtual_position is not None:
                 vx, vy = plan.virtual_position
-                width, height = parse_resolution(res_str)
+                virt_out = by_name.get(target)
+                virt_raw = raw_by_name.get(target, {})
+                if virt_out is not None and virt_out.width > 0 and virt_out.height > 0:
+                    width, height = virt_out.width, virt_out.height
+                else:
+                    width, height = parse_resolution(res_str)
+                virt_rate = virt_raw.get("refreshRate")
+                if isinstance(virt_rate, (int, float)) and not isinstance(virt_rate, bool) and virt_rate > 0:
+                    rate_str = (
+                        str(int(round(virt_rate)))
+                        if abs(virt_rate - round(virt_rate)) < 1e-3
+                        else f"{virt_rate:.2f}"
+                    )
+                else:
+                    rate_str = str(fps)
+                eff_scale = virt_out.scale if virt_out is not None and virt_out.scale > 0 else v_scale
                 res = subprocess.run(
                     [
                         "hyprctl",
                         "keyword",
                         "monitor",
-                        f"{target},{width}x{height}@{fps},{vx}x{vy},{v_scale}",
+                        f"{target},{width}x{height}@{rate_str},{vx}x{vy},{eff_scale}",
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

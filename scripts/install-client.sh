@@ -23,6 +23,7 @@ RESTORE_BRIGHTNESS="auto"
 RESTORE_GETTY="true"
 INSTALL_SUDOERS=false
 ENABLE_BOOT_SCREEN_OFF=false
+DISABLE_INPUT=false
 FORCE_CONF=false
 NO_SYSTEMCTL_RELOAD=false
 NON_INTERACTIVE=false
@@ -52,6 +53,7 @@ Options:
   --restore-getty BOOL        'true' or 'false' (default: true)
   --install-sudoers           Install least-privilege /etc/sudoers.d/linux-sidecar-moonlight
   --enable-boot-screen-off    Install headless-screen-off.service (powers off panel on boot)
+  --disable-input             Isolate /dev/input and disable Qt EGLFS input (display-only kiosk)
   --force-conf                Overwrite existing /etc/linux-sidecar-client.conf
   --no-systemctl-reload       Skip systemctl daemon-reload / enable calls
   --non-interactive           Do not prompt for missing values
@@ -97,6 +99,7 @@ while [[ $# -gt 0 ]]; do
         --restore-getty) require_arg "$1" "$#"; RESTORE_GETTY="$2"; shift 2 ;;
         --install-sudoers) INSTALL_SUDOERS=true; shift ;;
         --enable-boot-screen-off) ENABLE_BOOT_SCREEN_OFF=true; shift ;;
+        --disable-input) DISABLE_INPUT=true; shift ;;
         --force-conf) FORCE_CONF=true; shift ;;
         --no-systemctl-reload) NO_SYSTEMCTL_RELOAD=true; shift ;;
         --non-interactive) NON_INTERACTIVE=true; shift ;;
@@ -240,12 +243,21 @@ EOF
     write_file "$CONF_DST" 0644 "$CONF_CONTENT"
 fi
 
+SUPPLEMENTARY_GROUPS="video render input"
+INPUT_ISOLATION_LINES=""
+if [[ "$DISABLE_INPUT" == true ]]; then
+    SUPPLEMENTARY_GROUPS="video render"
+    INPUT_ISOLATION_LINES=$'\nEnvironment=QT_QPA_EGLFS_DISABLE_INPUT=1\nInaccessiblePaths=-/dev/input'
+fi
+
 UNIT_CONTENT="$(cat "$REPO_ROOT/client/moonlight.service.template")"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{TTY_NAME\}\}/$TTY_NAME}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{CLIENT_USER\}\}/$CLIENT_USER}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{CLIENT_GROUP\}\}/$CLIENT_GROUP}"
+UNIT_CONTENT="${UNIT_CONTENT//\{\{SUPPLEMENTARY_GROUPS\}\}/$SUPPLEMENTARY_GROUPS}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{CLIENT_HOME\}\}/$CLIENT_HOME}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{CLIENT_UID\}\}/$CLIENT_UID}"
+UNIT_CONTENT="${UNIT_CONTENT//\{\{INPUT_ISOLATION_LINES\}\}/$INPUT_ISOLATION_LINES}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{MOONLIGHT_BIN\}\}/$MOONLIGHT_BIN}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{HOST_ADDRESS\}\}/$HOST_ADDRESS}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{APP_NAME\}\}/$APP_NAME}"

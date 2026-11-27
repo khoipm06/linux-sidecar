@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any
 
 from linux_sidecar.backends import DisplayBackend, create_backend, detect_backend_name
@@ -24,33 +25,56 @@ from linux_sidecar.discover import (
     local_ipv4_addresses,
     read_sunshine_conf,
     read_sunshine_paired_devices,
+    sunshine_input_state,
+    sync_sunshine_input_conf,
 )
+from linux_sidecar.icons import notification_icon
 from linux_sidecar.layout import logical_size
 from linux_sidecar.sunshine import (
     detect_sunshine_service,
     ensure_sunshine_running,
     is_sunshine_running,
+    restart_sunshine_service,
 )
+
+
+def _parse_pos_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    try:
+        val = int(raw.strip())
+        return val if val > 0 else None
+    except ValueError:
+        return None
 
 
 class SidecarController:
     def __init__(self, config_path: pathlib.Path, config: dict[str, Any] | None = None):
         self.config_path = config_path
+        self._lock = threading.RLock()
         self.config = config if config is not None else load_config(config_path)
 
     def reload_config(self) -> dict[str, Any]:
-        self.config = load_config(self.config_path)
-        return self.config
+        with self._lock:
+            self.config = load_config(self.config_path)
+            return self.config
 
     def get_backend(self) -> DisplayBackend | None:
         return create_backend(self.config)
 
-    def notify(self, title: str, message: str, icon: str = "video-display", urgency: str = "normal") -> None:
+    def notify(
+        self,
+        title: str,
+        message: str,
+        icon: str | None = None,
+        urgency: str = "normal",
+    ) -> None:
         if not shutil.which("notify-send"):
             return
+        resolved_icon = icon or notification_icon(active=True)
         try:
             subprocess.run(
-                ["notify-send", "-a", "Linux Sidecar", "-i", icon, "-u", urgency, title, message],
+                ["notify-send", "-a", "Linux Sidecar", "-i", resolved_icon, "-u", urgency, title, message],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=3,
@@ -191,14 +215,24 @@ class SidecarController:
         height: int | None = None,
         fps: int | None = None,
     ) -> tuple[bool, str]:
+        errors = validate_config(self.config, require_client=False)
+        if errors:
+            return False, "; ".join(errors)
+
         backend = self.get_backend()
         if backend is None or not backend.is_available():
             return False, self._backend_error_message(backend)
 
+        eff_w = width if width and width > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_WIDTH"))
+        eff_h = height if height and height > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_HEIGHT"))
+        eff_fps = fps if fps and fps > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_FPS"))
+
         resolution = str_field(self.config, "resolution", "1920x1080")
-        if width and height and width > 0 and height > 0:
-            resolution = f"{width}x{height}"
-        refresh_rate = fps if fps and fps > 0 else int(self.config.get("refresh_rate", 60))
+        if eff_w and eff_h and 100 <= eff_w <= 16384 and 100 <= eff_h <= 16384:
+            resolution = f"{eff_w}x{eff_h}"
+        refresh_rate = (
+            eff_fps if eff_fps and 1 <= eff_fps <= 480 else int(self.config.get("refresh_rate", 60))
+        )
         scale = float(self.config.get("scale", 1.0))
 
         disabled = [
@@ -213,6 +247,24 @@ class SidecarController:
         backend.arrange(disabled)
         return True, f"Hook created virtual output {backend.virtual_output_name()} ({resolution})."
 
+    def apply_sunshine_input_policy(self, disable_input: bool) -> tuple[bool, str]:
+        cfg = self.config
+        conf_path = find_sunshine_config_dir() / "sunshine.conf"
+        sync_sunshine_input_conf(conf_path, disable_input)
+        mode_desc = "disabled (display-only)" if disable_input else "enabled"
+        backend = create_backend(cfg)
+        active = bool(backend and backend.is_available() and backend.is_active())
+        if active:
+            return (
+                True,
+                f"Sunshine client input set to {mode_desc} in {conf_path}; "
+                "restart Sunshine after disconnect.",
+            )
+        restarted, restart_msg = restart_sunshine_service(cfg)
+        if restarted:
+            return True, f"Sunshine client input set to {mode_desc}. {restart_msg}"
+        return True, f"Sunshine client input set to {mode_desc} in {conf_path}. {restart_msg}"
+
     def hook_stop(self) -> tuple[bool, str]:
         backend = self.get_backend()
         if backend is None or not backend.is_available():
@@ -222,14 +274,15 @@ class SidecarController:
         return ok, msg
 
     def get_status(self) -> dict[str, Any]:
-        host_name = effective_host_name(self.config)
-        backend = self.get_backend()
+        cfg = self.config
+        host_name = effective_host_name(cfg)
+        backend = create_backend(cfg)
         backend_name = backend.name if backend else "unavailable"
         virtual_output = backend.virtual_output_name() if backend else "Virtual-1"
         virtual_active = bool(backend and backend.is_available() and backend.is_active())
 
         physical_displays: list[dict[str, Any]] = []
-        actual_resolution = str_field(self.config, "resolution", "1920x1080")
+        actual_resolution = str_field(cfg, "resolution", "1920x1080")
         actual_pos: tuple[int, int] | None = None
         if backend and backend.is_available():
             for o in backend.list_outputs():
@@ -246,7 +299,7 @@ class SidecarController:
                     "priority": o.priority,
                 })
 
-        adapter = create_client_adapter(self.config)
+        adapter = create_client_adapter(cfg)
         client_info = adapter.status()
 
         exec_target = str(client_info.get("exec_target", "")).strip()
@@ -262,8 +315,8 @@ class SidecarController:
             "virtual_active": virtual_active,
             "resolution": actual_resolution,
             "actual_pos": list(actual_pos) if actual_pos is not None else None,
-            "refresh_rate": int(self.config.get("refresh_rate", 60)),
-            "position": str_field(self.config, "position", "right"),
+            "refresh_rate": int(cfg.get("refresh_rate", 60)),
+            "position": str_field(cfg, "position", "right"),
             "physical_displays": physical_displays,
             "client_mode": client_info["mode"],
             "client_name": client_info["client_name"],
@@ -328,14 +381,15 @@ class SidecarController:
         return "\n".join(lines)
 
     def run_doctor(self) -> dict[str, Any]:
+        cfg = self.config
         detected = detect_backend_name()
-        backend = self.get_backend()
+        backend = create_backend(cfg)
         backend_ok = bool(backend and backend.is_available())
         missing_backend_tools = backend.missing_requirements() if backend else []
 
-        sunshine_unit = detect_sunshine_service(self.config)
+        sunshine_unit = detect_sunshine_service(cfg)
         sunshine_bin = shutil.which("sunshine")
-        sunshine_active = is_sunshine_running(self.config)
+        sunshine_active = is_sunshine_running(cfg)
 
         sunshine_dir = find_sunshine_config_dir()
         sunshine_conf_path = sunshine_dir / "sunshine.conf"
@@ -369,10 +423,10 @@ class SidecarController:
         except ImportError:
             pass
 
-        cfg_errors = validate_config(self.config, require_client=False)
-        client_mode = str_field(self.config, "client_mode", "manual")
-        adapter = create_client_adapter(self.config)
-        has_client_target = client_mode != "ssh-systemd" or bool(str_field(self.config, "client_host"))
+        cfg_errors = validate_config(cfg, require_client=False)
+        client_mode = str_field(cfg, "client_mode", "manual")
+        adapter = create_client_adapter(cfg)
+        has_client_target = client_mode != "ssh-systemd" or bool(str_field(cfg, "client_host"))
         client_status = adapter.status() if has_client_target else {}
 
         exec_target = str(client_status.get("exec_target", "")).strip()
@@ -381,7 +435,7 @@ class SidecarController:
         return {
             "os": platform.platform(),
             "python": platform.python_version(),
-            "hostname": effective_host_name(self.config),
+            "hostname": effective_host_name(cfg),
             "local_ips": local_ipv4_addresses(),
             "session_type": os.environ.get("XDG_SESSION_TYPE", "unset"),
             "desktop": os.environ.get("XDG_CURRENT_DESKTOP", "unset"),
@@ -396,6 +450,8 @@ class SidecarController:
             "sunshine_conf_path": str(sunshine_conf_path),
             "sunshine_conf_capture": sunshine_conf.get("capture", "unset"),
             "sunshine_prep_configured": "global_prep_cmd" in sunshine_conf,
+            "sunshine_input_state": sunshine_input_state(sunshine_conf),
+            "disable_client_input": bool(cfg.get("disable_client_input", False)),
             "sunshine_paired_devices": [d["name"] for d in paired_devices if d.get("name")],
             "avahi_active": avahi_active,
             "tray_binding": tray_binding,
@@ -434,6 +490,8 @@ class SidecarController:
             f"(capture={report['sunshine_conf_capture']}, "
             f"recommended={report['recommended_sunshine_capture']}, "
             f"prep_cmd={'yes' if report['sunshine_prep_configured'] else 'no'})",
+            f"Client Input      : Sunshine={report['sunshine_input_state']} "
+            f"(config disable_client_input={'true' if report['disable_client_input'] else 'false'})",
             f"Paired Clients    : {paired}",
             f"Avahi / mDNS      : {'active' if report['avahi_active'] else 'inactive'}",
             f"Tray Indicator    : {report['tray_binding']}",

@@ -12,6 +12,13 @@ from typing import Any
 
 from linux_sidecar.config import save_config, validate_config
 from linux_sidecar.controller import SidecarController
+from linux_sidecar.icons import (
+    ICON_NAME_ACTIVE,
+    ICON_NAME_INACTIVE,
+    assets_dir,
+    notification_icon,
+)
+from linux_sidecar.theme import sync_gtk_theme
 
 
 def _load_tray_modules():
@@ -34,7 +41,7 @@ class SidecarTray:
     def __init__(self, controller: SidecarController, gi_modules: tuple[Any, Any, Any] | None = None):
         self.controller = controller
         self.lock_file = None
-        self._config_lock = threading.Lock()
+        self._config_lock = getattr(controller, "_lock", threading.Lock())
         self._ensure_single_instance()
 
         if gi_modules is not None:
@@ -55,12 +62,16 @@ class SidecarTray:
         self.Gtk = Gtk
         self.IndicatorMod = IndicatorMod
         self.GLib = GLib
+        self._theme_proxy = sync_gtk_theme(Gtk, GLib)
 
         self.indicator = IndicatorMod.Indicator.new(
             "linux_sidecar_tray",
-            "video-display",
+            ICON_NAME_INACTIVE,
             IndicatorMod.IndicatorCategory.APPLICATION_STATUS,
         )
+        icon_dir = assets_dir()
+        if icon_dir.is_dir() and hasattr(self.indicator, "set_icon_theme_path"):
+            self.indicator.set_icon_theme_path(str(icon_dir))
         self.indicator.set_status(IndicatorMod.IndicatorStatus.ACTIVE)
         self.indicator.set_title("Linux Sidecar")
 
@@ -166,10 +177,10 @@ class SidecarTray:
                     title_action = "Disabled" if was_active else "Enabled"
                     if was_active:
                         success, msg = self.controller.stop_screen(verbose=False)
-                        icon = "preferences-desktop-display" if success else "dialog-error"
+                        icon = notification_icon(active=False) if success else "dialog-error"
                     else:
                         success, msg = self.controller.start_screen(verbose=False)
-                        icon = "video-display" if success else "dialog-error"
+                        icon = notification_icon(active=True) if success else "dialog-error"
             except Exception as exc:
                 success = False
                 title_action = "Error"
@@ -198,33 +209,45 @@ class SidecarTray:
         self.is_refreshing = True
 
         def worker() -> None:
+            cfg: dict[str, Any] | None = None
             st: dict[str, Any] | None = None
             err_msg: str | None = None
             try:
                 with self._config_lock:
-                    cfg = self.controller.reload_config()
-                    errors = validate_config(cfg, require_client=False)
-                    if errors:
-                        err_msg = errors[0]
-                    else:
-                        st = self.controller.get_status()
+                    cfg = self.controller.reload_config().copy()
+                errors = validate_config(cfg, require_client=False)
+                if errors:
+                    err_msg = errors[0]
+                else:
+                    st = self.controller.get_status()
             except Exception as exc:
                 err_msg = str(exc) or "Status check failed."
-            finally:
-                self.is_refreshing = False
 
             if err_msg is not None:
                 self.GLib.idle_add(self._apply_error, err_msg, send_notification)
-            elif st is not None:
-                self.GLib.idle_add(self._sync_and_apply_status, st, send_notification)
+            elif st is not None and cfg is not None:
+                self.GLib.idle_add(self._sync_and_apply_status, cfg, st, send_notification)
+            else:
+                self.GLib.idle_add(self._clear_refreshing)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _sync_and_apply_status(self, st: dict[str, Any], send_notification: bool) -> bool:
-        self._sync_poll_timer(self.controller.config)
+    def _clear_refreshing(self) -> bool:
+        self.is_refreshing = False
+        return False
+
+    def _sync_and_apply_status(
+        self,
+        cfg: dict[str, Any],
+        st: dict[str, Any],
+        send_notification: bool,
+    ) -> bool:
+        self.is_refreshing = False
+        self._sync_poll_timer(cfg)
         return self._apply_status(st, send_notification)
 
     def _apply_error(self, err_msg: str, send_notification: bool) -> bool:
+        self.is_refreshing = False
         if self.is_busy:
             return False
         self.indicator.set_icon_full("dialog-warning", "Linux Sidecar configuration error")
@@ -240,13 +263,13 @@ class SidecarTray:
 
         active = st["virtual_active"]
         if active:
-            self.indicator.set_icon_full("video-display", "Extended display active")
+            self.indicator.set_icon_full(ICON_NAME_ACTIVE, "Extended display active")
             self.item_header.set_label("Extended Display: Active")
             self.item_toggle.set_label("Turn Off Extended Display")
             res_info = f"{st['resolution']}@{st['refresh_rate']}Hz"
             self.item_host.set_label(f"Host ({st['host_name']}): {st['virtual_output']} ({res_info})")
         else:
-            self.indicator.set_icon_full("preferences-desktop-display", "Extended display inactive")
+            self.indicator.set_icon_full(ICON_NAME_INACTIVE, "Extended display inactive")
             self.item_header.set_label("Extended Display: Inactive")
             self.item_toggle.set_label("Turn On Extended Display")
             self.item_host.set_label(f"Host ({st['host_name']} | {st['display_backend']}): Off")
@@ -277,7 +300,7 @@ class SidecarTray:
             self.controller.notify(
                 "Linux Sidecar Status",
                 f"Display: {state_str} | {st['client_name']}: {client_str}",
-                icon="video-display" if active else "preferences-desktop-display",
+                icon=notification_icon(active=active),
             )
         return False
 
@@ -294,10 +317,17 @@ class SidecarTray:
         self._window.present()
 
     def _on_config_clicked(self, _widget: Any) -> None:
-        if not self.controller.config_path.exists():
-            save_config(self.controller.config_path, self.controller.config)
+        try:
+            with self._config_lock:
+                if not self.controller.config_path.exists():
+                    save_config(self.controller.config_path, self.controller.config)
+        except OSError:
+            return
         if shutil.which("xdg-open"):
-            subprocess.Popen(["xdg-open", str(self.controller.config_path)])
+            try:
+                subprocess.Popen(["xdg-open", str(self.controller.config_path)], start_new_session=True)
+            except OSError:
+                pass
 
     def _on_timer(self) -> bool:
         self.refresh_status(send_notification=False)

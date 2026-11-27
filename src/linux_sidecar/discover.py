@@ -10,7 +10,9 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -237,15 +239,73 @@ def read_sunshine_conf(conf_path: pathlib.Path) -> dict[str, str]:
     return values
 
 
+def _is_sidecar_prep_entry(entry: dict[str, Any], start_cmd: str) -> bool:
+    do_val = str(entry.get("do", "")).strip()
+    if not do_val:
+        return False
+    if do_val == start_cmd.strip():
+        return True
+    if "start-virtual.sh" in do_val:
+        return True
+    if "linux-sidecar" in do_val and "hook start" in do_val:
+        return True
+    return False
+
+
+def _update_sunshine_conf_keys(conf_path: pathlib.Path, desired: dict[str, str]) -> None:
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    if conf_path.exists():
+        existing_mode = stat.S_IMODE(conf_path.stat().st_mode)
+        existing_lines = conf_path.read_text(encoding="utf-8").splitlines()
+    else:
+        existing_lines = []
+
+    seen: set[str] = set()
+    new_lines: list[str] = []
+    for line in existing_lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key in desired:
+                if key not in seen:
+                    new_lines.append(f"{key} = {desired[key]}")
+                    seen.add(key)
+                continue
+        new_lines.append(line)
+
+    for key, val in desired.items():
+        if key not in seen:
+            new_lines.append(f"{key} = {val}")
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{conf_path.name}.",
+        suffix=".tmp",
+        dir=str(conf_path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(new_lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, existing_mode if existing_mode is not None else 0o644)
+        os.replace(tmp_name, conf_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def configure_sunshine_conf(
     conf_path: pathlib.Path,
     capture_hint: str,
     start_cmd: str,
     stop_cmd: str,
     output_name: str | None = None,
+    disable_input: bool | None = None,
 ) -> None:
-    conf_path.parent.mkdir(parents=True, exist_ok=True)
-    existing_lines = conf_path.read_text(encoding="utf-8").splitlines() if conf_path.exists() else []
     existing_map = read_sunshine_conf(conf_path)
 
     prep_entries: list[dict[str, str]] = []
@@ -256,7 +316,7 @@ def configure_sunshine_conf(
             if isinstance(parsed, list):
                 prep_entries = [
                     e for e in parsed
-                    if isinstance(e, dict) and "start-virtual.sh" not in str(e.get("do", ""))
+                    if isinstance(e, dict) and not _is_sidecar_prep_entry(e, start_cmd)
                 ]
         except json.JSONDecodeError:
             prep_entries = []
@@ -268,24 +328,36 @@ def configure_sunshine_conf(
     }
     if output_name:
         desired["output_name"] = output_name
+    if disable_input is not None:
+        state = "disabled" if disable_input else "enabled"
+        desired["keyboard"] = state
+        desired["mouse"] = state
+        desired["controller"] = state
 
-    seen: set[str] = set()
-    new_lines: list[str] = []
-    for line in existing_lines:
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#") and "=" in stripped:
-            key = stripped.split("=", 1)[0].strip()
-            if key in desired:
-                new_lines.append(f"{key} = {desired[key]}")
-                seen.add(key)
-                continue
-        new_lines.append(line)
+    _update_sunshine_conf_keys(conf_path, desired)
 
-    for key, val in desired.items():
-        if key not in seen:
-            new_lines.append(f"{key} = {val}")
 
-    conf_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+def sync_sunshine_input_conf(conf_path: pathlib.Path, disable_input: bool) -> None:
+    state = "disabled" if disable_input else "enabled"
+    _update_sunshine_conf_keys(
+        conf_path,
+        {
+            "keyboard": state,
+            "mouse": state,
+            "controller": state,
+        },
+    )
+
+
+def sunshine_input_state(sunshine_conf: dict[str, str]) -> str:
+    kb = sunshine_conf.get("keyboard", "enabled").strip().lower()
+    ms = sunshine_conf.get("mouse", "enabled").strip().lower()
+    ct = sunshine_conf.get("controller", "enabled").strip().lower()
+    if kb == "disabled" and ms == "disabled" and ct == "disabled":
+        return "disabled (display-only)"
+    if kb == "enabled" and ms == "enabled" and ct == "enabled":
+        return "enabled"
+    return f"keyboard={kb}, mouse={ms}, controller={ct}"
 
 
 def read_sunshine_paired_devices(sunshine_dir: pathlib.Path) -> list[dict[str, str]]:

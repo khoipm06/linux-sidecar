@@ -89,10 +89,10 @@ def format_service_state(remote: dict[str, str]) -> str:
         sockets = 0
     streaming = remote.get("moonlight_streaming", "0") == "1"
     err = remote.get("moonlight_error", "")
-    if err:
-        return f"active (disconnected: {err})"
     if streaming and sockets > 0:
         return f"active (streaming, {sockets} sockets)"
+    if err:
+        return f"active (disconnected: {err})"
     if streaming:
         return "active (streaming)"
     if sockets > 0:

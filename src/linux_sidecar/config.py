@@ -9,6 +9,7 @@ import os
 import pathlib
 import re
 import socket
+import tempfile
 from typing import Any
 
 RESOLUTION_RE = re.compile(r"^\d{3,5}x\d{3,5}$")
@@ -43,6 +44,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "client_start_cmd": "",
     "client_stop_cmd": "",
     "client_status_cmd": "",
+    "disable_client_input": False,
     "poll_interval_sec": 30,
 }
 
@@ -180,6 +182,9 @@ def validate_config(cfg: dict[str, Any], require_client: bool = False) -> list[s
     if not isinstance(cfg.get("use_sudo", True), bool):
         errors.append("use_sudo must be a boolean (true or false).")
 
+    if not isinstance(cfg.get("disable_client_input", False), bool):
+        errors.append("disable_client_input must be a boolean (true or false).")
+
     res = str_field(cfg, "resolution")
     if not RESOLUTION_RE.match(res):
         errors.append(f"Invalid resolution '{res}'. Expected WIDTHxHEIGHT (e.g. 1920x1080).")
@@ -230,9 +235,24 @@ def load_config(config_path: pathlib.Path) -> dict[str, Any]:
 
 def save_config(config_path: pathlib.Path, cfg: dict[str, Any]) -> None:
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(config_path, "w", encoding="utf-8") as handle:
-        json.dump(normalize_config(cfg), handle, indent=2)
-        handle.write("\n")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{config_path.name}.",
+        suffix=".tmp",
+        dir=str(config_path.parent),
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(normalize_config(cfg), handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, config_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def effective_host_name(cfg: dict[str, Any]) -> str:

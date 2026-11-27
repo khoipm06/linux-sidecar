@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.0] - 2026-11-27
+
+### Added
+- Display-only input blocking (`disable_client_input` config key, `--disable-client-input` CLI/installer flag, GUI toggle, and `install-client.sh --disable-input`) configuring Sunshine (`keyboard`/`mouse`/`controller = disabled`) and isolating `/dev/input` plus `QT_QPA_EGLFS_DISABLE_INPUT=1` on headless Linux kiosks.
+- Host desktop theme synchronization for GTK3 via `org.freedesktop.portal.Settings` (`color-scheme` and live `SettingChanged` updates) with automatic KDE Plasma `Breeze` theme resolution when `gtk-theme-name` is unset.
+- Bundled 2D flat SVG icons (`linux-sidecar.svg` and `linux-sidecar-inactive.svg`) wired into desktop launchers, GTK3 window, system tray indicator, and `install-host.sh` (`--icons-dir`).
+
+### Changed
+- Redesigned the GUI Status & Diagnostics tab so Host and Client summaries sit side-by-side and the full `doctor` output renders immediately in a tall framed view without dragging or scrolling, and moved Sunshine input-policy restarts off the GTK3 main thread.
+- Narrowed documentation and package metadata to state exact support boundaries (KDE Plasma 6 Wayland hardware-verified; Hyprland, Sway, X11, and custom hooks experimental; GNOME Wayland and other compositors out of scope natively).
+- Made `save_config()` and `sunshine.conf` updates atomic using temporary files, `fsync`, and `os.replace()` to prevent concurrent tray or Sunshine reads from seeing partial writes.
+- Updated `linux-sidecar hook start` to read `SUNSHINE_CLIENT_WIDTH`, `SUNSHINE_CLIENT_HEIGHT`, and `SUNSHINE_CLIENT_FPS` directly from environment variables instead of relying on shell expansion inside Sunshine `global_prep_cmd`.
+
+### Fixed
+- Fixed `configure_sunshine_conf()` appending duplicate `linux-sidecar hook start` entries into `global_prep_cmd` and duplicating repeated keys on subsequent runs.
+- Fixed `ssh-systemd` status formatting reporting an active live stream as disconnected when earlier log lines in the same invocation contained a transient connection error.
+- Fixed `HyprlandBackend.arrange()` and `SwayBackend.arrange()` dropping physical monitor refresh rate/transform or overwriting active virtual monitor resolution and refresh rate set via `hook start`.
+- Fixed `KdeWaylandBackend.destroy_virtual()` reporting success when the virtual output remained present after stopping the unit, and `restart_sunshine_service()` reporting Sunshine as stopped when an unmanaged `sunshine` process was running outside systemd.
+- Fixed `linux-sidecar setup` saving unvalidated configuration values, `linux-sidecar --config <path> init --disable-client-input` mutating host Sunshine config, and unescaped Pango markup, hardcoded error text colors, and unhandled I/O exceptions in the GTK3 GUI.
+
 ## [0.1.8] - 2026-11-27
 
 ### Added

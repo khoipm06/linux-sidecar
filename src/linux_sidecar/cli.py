@@ -55,6 +55,16 @@ def open_config_editor(config_path: pathlib.Path) -> int:
     return 1
 
 
+def _optional_int(value: str) -> int | None:
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid integer value: '{value}'") from exc
+
+
 def handle_init(args: argparse.Namespace, config_path: pathlib.Path) -> int:
     cfg = load_config(config_path)
 
@@ -76,6 +86,7 @@ def handle_init(args: argparse.Namespace, config_path: pathlib.Path) -> int:
             "sunshine_service",
             "poll_interval",
             "use_sudo",
+            "disable_client_input",
         )
     )
 
@@ -111,6 +122,8 @@ def handle_init(args: argparse.Namespace, config_path: pathlib.Path) -> int:
         cfg["poll_interval_sec"] = args.poll_interval
     if args.use_sudo is not None:
         cfg["use_sudo"] = args.use_sudo
+    if args.disable_client_input is not None:
+        cfg["disable_client_input"] = args.disable_client_input
 
     if not provided_any and sys.stdin.isatty():
         def ask(prompt: str, default: Any) -> str:
@@ -141,10 +154,25 @@ def handle_init(args: argparse.Namespace, config_path: pathlib.Path) -> int:
 
     save_config(config_path, cfg)
     print(f"Wrote configuration to {config_path}")
+    if args.disable_client_input is not None:
+        is_default_cfg = config_path.resolve() == default_config_path().resolve()
+        sunshine_dir = find_sunshine_config_dir()
+        if is_default_cfg and ((sunshine_dir / "sunshine.conf").exists() or sunshine_dir.exists()):
+            ctrl = SidecarController(config_path=config_path, config=cfg)
+            _, policy_msg = ctrl.apply_sunshine_input_policy(args.disable_client_input)
+            print(policy_msg)
+        else:
+            print("Run 'linux-sidecar setup --configure-sunshine' to apply input settings to Sunshine.")
     return 0
 
 
 def handle_discover(args: argparse.Namespace) -> int:
+    if not (1 <= args.port <= 65535):
+        print(f"Error: Invalid --port '{args.port}'. Must be between 1 and 65535.", file=sys.stderr)
+        return 1
+    if args.timeout < 1:
+        print(f"Error: Invalid --timeout '{args.timeout}'. Must be at least 1.", file=sys.stderr)
+        return 1
     sunshine_hosts = discover_sunshine_hosts()
     clients = discover_lan_clients(
         ssh_user=args.user or "",
@@ -190,6 +218,9 @@ def handle_discover(args: argparse.Namespace) -> int:
 
 
 def handle_setup(args: argparse.Namespace, config_path: pathlib.Path) -> int:
+    if not (1 <= args.port <= 65535):
+        print(f"Error: Invalid --port '{args.port}'. Must be between 1 and 65535.", file=sys.stderr)
+        return 1
     cfg = load_config(config_path)
     detected = detect_backend_name()
     if detected:
@@ -238,6 +269,15 @@ def handle_setup(args: argparse.Namespace, config_path: pathlib.Path) -> int:
         else:
             cfg["client_mode"] = "manual"
 
+    if args.disable_client_input is not None:
+        cfg["disable_client_input"] = args.disable_client_input
+
+    errors = validate_config(cfg, require_client=False)
+    if errors:
+        for err in errors:
+            print(f"Error: {err}", file=sys.stderr)
+        return 1
+
     save_config(config_path, cfg)
     print(f"Saved configuration to {config_path}")
 
@@ -248,13 +288,21 @@ def handle_setup(args: argparse.Namespace, config_path: pathlib.Path) -> int:
         conf_file = sunshine_dir / "sunshine.conf"
         fallback_cli = str(pathlib.Path.home() / ".local" / "bin" / "linux-sidecar")
         cli_path = shutil.which("linux-sidecar") or fallback_cli
-        start_hook = (
-            f"{cli_path} hook start --width ${{SUNSHINE_CLIENT_WIDTH}} "
-            f"--height ${{SUNSHINE_CLIENT_HEIGHT}} --fps ${{SUNSHINE_CLIENT_FPS}}"
+        quoted_cli = shlex.quote(cli_path)
+        start_hook = f"{quoted_cli} hook start"
+        stop_hook = f"{quoted_cli} hook stop"
+        disable_input = bool(cfg.get("disable_client_input", False))
+        configure_sunshine_conf(
+            conf_file,
+            capture,
+            start_hook,
+            stop_hook,
+            disable_input=disable_input,
         )
-        stop_hook = f"{cli_path} hook stop"
-        configure_sunshine_conf(conf_file, capture, start_hook, stop_hook)
-        print(f"Updated Sunshine config at {conf_file} (capture = {capture})")
+        print(
+            f"Updated Sunshine config at {conf_file} "
+            f"(capture = {capture}, client input = {'disabled' if disable_input else 'enabled'})"
+        )
 
     return 0
 
@@ -262,7 +310,7 @@ def handle_setup(args: argparse.Namespace, config_path: pathlib.Path) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="linux-sidecar",
-        description="Wireless extended display controller using virtual monitors, Sunshine, and Moonlight.",
+        description="Virtual extended display controller for Linux hosts using Sunshine and Moonlight.",
     )
     parser.add_argument(
         "--config",
@@ -306,6 +354,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_setup.add_argument("--user", default=None, help="SSH username override for client discovery.")
     p_setup.add_argument("--port", type=int, default=22, help="SSH port for client discovery.")
+    p_setup.add_argument(
+        "--disable-client-input",
+        dest="disable_client_input",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Disable keyboard, mouse, and gamepad input from client devices (display-only mode).",
+    )
 
     p_config = sub.add_parser("config", help="Display or edit configuration.")
     p_config.add_argument("--edit", action="store_true", help="Open config file in $EDITOR or xdg-open.")
@@ -342,13 +397,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Prefix remote systemctl commands with sudo -n (use --no-sudo to disable).",
     )
+    p_init.add_argument(
+        "--disable-client-input",
+        dest="disable_client_input",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Disable keyboard, mouse, and gamepad input from client devices (display-only mode).",
+    )
 
     p_hook = sub.add_parser("hook", help="Sunshine global_prep_cmd integration hooks.")
     hook_sub = p_hook.add_subparsers(dest="hook_action")
     p_hook_start = hook_sub.add_parser("start", help="Create and position virtual display.")
-    p_hook_start.add_argument("--width", type=int, default=None)
-    p_hook_start.add_argument("--height", type=int, default=None)
-    p_hook_start.add_argument("--fps", type=int, default=None)
+    p_hook_start.add_argument("--width", type=_optional_int, default=None)
+    p_hook_start.add_argument("--height", type=_optional_int, default=None)
+    p_hook_start.add_argument("--fps", type=_optional_int, default=None)
     hook_sub.add_parser("stop", help="Destroy virtual display and normalize physical layout.")
 
     sub.add_parser("gui", help="Open GTK3 dashboard and settings window.")

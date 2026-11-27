@@ -102,9 +102,10 @@ class ConfigValidationTests(unittest.TestCase):
             "ssh_timeout_sec": 0,
             "poll_interval_sec": -1,
             "use_sudo": "yes",
+            "disable_client_input": "no",
         })
         errors = validate_config(bad, require_client=True)
-        self.assertGreaterEqual(len(errors), 10)
+        self.assertGreaterEqual(len(errors), 11)
 
     def test_corrupt_json_falls_back_to_defaults(self) -> None:
         import tempfile
@@ -113,6 +114,21 @@ class ConfigValidationTests(unittest.TestCase):
             p = pathlib.Path(tmp) / "config.json"
             p.write_text("{broken", encoding="utf-8")
             self.assertEqual(load_config(p), DEFAULT_CONFIG)
+
+    def test_save_config_writes_atomically_without_leftover_tmp_files(self) -> None:
+        import tempfile
+
+        from linux_sidecar.config import save_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            p = root / "config.json"
+            cfg = DEFAULT_CONFIG.copy()
+            cfg["disable_client_input"] = True
+            save_config(p, cfg)
+            loaded = load_config(p)
+            self.assertTrue(loaded["disable_client_input"])
+            self.assertEqual([f.name for f in root.iterdir()], ["config.json"])
 
     def test_default_config_path_respects_xdg_and_env(self) -> None:
         import os

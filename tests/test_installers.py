@@ -33,8 +33,17 @@ class InstallerTests(unittest.TestCase):
             cfg_dir = root / "cfg"
             app_dir = root / "apps"
             auto_dir = root / "autostart"
+            icons_dir = root / "icons"
             sun_dir = root / "sunshine"
 
+            fake_home = root / "home"
+            fake_home.mkdir()
+            env = {
+                **os.environ,
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(root / "xdg_config"),
+                "XDG_DATA_HOME": str(root / "xdg_data"),
+            }
             res = subprocess.run(
                 [
                     str(INSTALL_HOST),
@@ -43,14 +52,17 @@ class InstallerTests(unittest.TestCase):
                     "--config-dir", str(cfg_dir),
                     "--applications-dir", str(app_dir),
                     "--autostart-dir", str(auto_dir),
+                    "--icons-dir", str(icons_dir),
                     "--sunshine-dir", str(sun_dir),
                     "--display-backend", "hyprland",
                     "--client-mode", "manual",
                     "--resolution", "1600x900",
                     "--refresh-rate", "60",
+                    "--disable-client-input",
                     "--install-sunshine-scripts",
                     "--non-interactive",
                 ],
+                env=env,
                 capture_output=True,
                 text=True,
             )
@@ -60,11 +72,20 @@ class InstallerTests(unittest.TestCase):
             self.assertTrue((bin_dir / "linux-sidecar-tray").exists())
             self.assertTrue((app_dir / "linux-sidecar.desktop").exists())
             self.assertTrue((auto_dir / "linux-sidecar-tray.desktop").exists())
+            self.assertIn(
+                "Icon=linux-sidecar",
+                (app_dir / "linux-sidecar.desktop").read_text(encoding="utf-8"),
+            )
+            self.assertTrue((icons_dir / "hicolor" / "scalable" / "apps" / "linux-sidecar.svg").exists())
+            self.assertTrue(
+                (icons_dir / "hicolor" / "scalable" / "apps" / "linux-sidecar-inactive.svg").exists()
+            )
 
             cfg = json.loads((cfg_dir / "config.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg["display_backend"], "hyprland")
             self.assertEqual(cfg["client_mode"], "manual")
             self.assertEqual(cfg["resolution"], "1600x900")
+            self.assertTrue(cfg["disable_client_input"])
 
             ver = subprocess.run(
                 [str(bin_dir / "linux-sidecar"), "--version"],
@@ -72,7 +93,7 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertIn("0.1.8", ver.stdout)
+            self.assertIn("0.2.0", ver.stdout)
 
     def test_install_client_staged_root_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -101,6 +122,33 @@ class InstallerTests(unittest.TestCase):
             self.assertIn('TTY_DEVICE="/dev/tty2"', conf)
             unit = (root / "etc" / "systemd" / "system" / "moonlight.service").read_text(encoding="utf-8")
             self.assertIn("Conflicts=getty@tty2.service", unit)
+            self.assertIn("SupplementaryGroups=video render input", unit)
+            self.assertNotIn("InaccessiblePaths=/dev/input", unit)
+
+            # Verify --disable-input isolates /dev/input and disables Qt EGLFS input.
+            root_no_input = pathlib.Path(tmp) / "stage_no_input"
+            res_ni = subprocess.run(
+                [
+                    str(INSTALL_CLIENT),
+                    "--root", str(root_no_input),
+                    "--host-address", "192.168.1.10",
+                    "--user", "alice",
+                    "--group", "alice",
+                    "--uid", "1001",
+                    "--home", "/home/alice",
+                    "--disable-input",
+                    "--non-interactive",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ni.returncode, 0, res_ni.stderr)
+            unit_ni = (
+                root_no_input / "etc" / "systemd" / "system" / "moonlight.service"
+            ).read_text(encoding="utf-8")
+            self.assertIn("SupplementaryGroups=video render\n", unit_ni)
+            self.assertIn("Environment=QT_QPA_EGLFS_DISABLE_INPUT=1", unit_ni)
+            self.assertIn("InaccessiblePaths=-/dev/input", unit_ni)
 
             bad = subprocess.run(
                 [

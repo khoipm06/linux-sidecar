@@ -60,7 +60,11 @@ class _FakeGtk:
 class _FakeIndicator:
     def __init__(self, icon: str) -> None:
         self.icon = icon
+        self.icon_theme_path = ""
         self.menu = None
+
+    def set_icon_theme_path(self, path: str) -> None:
+        self.icon_theme_path = path
 
     def set_status(self, _status: int) -> None:
         pass
@@ -133,6 +137,8 @@ class TrayTests(unittest.TestCase):
                         break
                     threading.Event().wait(0.01)
                 self.assertIn("connect from any device", tray.item_client.label)
+                self.assertEqual(tray.indicator.icon, "linux-sidecar-inactive")
+                self.assertTrue(tray.indicator.icon_theme_path.endswith("assets"))
 
                 tray._on_toggle_clicked(None)
                 for _ in range(100):

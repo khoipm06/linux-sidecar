@@ -177,9 +177,13 @@ class KdeWaylandBackend(DisplayBackend):
 
         for _ in range(15):
             if not self.is_virtual_present():
-                break
+                return True, f"Removed virtual output '{self.virtual_output_name()}'."
             time.sleep(0.1)
-        return True, f"Removed virtual output '{self.virtual_output_name()}'."
+        return (
+            False,
+            f"Virtual output '{self.virtual_output_name()}' is still present after stopping "
+            f"{self.virtual_unit_name}.",
+        )
 
     def arrange(self, disabled_names: list[str] | None = None) -> bool:
         try:

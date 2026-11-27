@@ -35,12 +35,8 @@ class SwayBackend(DisplayBackend):
         data = json.loads(res.stdout)
         return data if isinstance(data, list) else []
 
-    def list_outputs(self) -> list[DisplayOutput]:
+    def _parse_outputs(self, raw: list[dict]) -> list[DisplayOutput]:
         outputs: list[DisplayOutput] = []
-        try:
-            raw = self._query_outputs()
-        except Exception:
-            return outputs
         for idx, o in enumerate(raw, start=1):
             name = o.get("name")
             if not name:
@@ -67,6 +63,13 @@ class SwayBackend(DisplayBackend):
                 )
             )
         return outputs
+
+    def list_outputs(self) -> list[DisplayOutput]:
+        try:
+            raw = self._query_outputs()
+        except Exception:
+            return []
+        return self._parse_outputs(raw)
 
     def is_virtual_present(self) -> bool:
         target = self.virtual_output_name()
@@ -162,7 +165,9 @@ class SwayBackend(DisplayBackend):
 
     def arrange(self, disabled_names: list[str] | None = None) -> bool:
         try:
-            outputs = self.list_outputs()
+            raw = self._query_outputs()
+            raw_by_name = {str(o.get("name")): o for o in raw if o.get("name")}
+            outputs = self._parse_outputs(raw)
             target = self.virtual_output_name()
             if not any(o.name == target for o in outputs):
                 fallback = next((o.name for o in outputs if o.name.startswith("HEADLESS-")), None)
@@ -196,19 +201,35 @@ class SwayBackend(DisplayBackend):
                 )
             if plan.virtual_position is not None:
                 vx, vy = plan.virtual_position
-                width, height = parse_resolution(res_str)
+                virt_raw = raw_by_name.get(target, {})
+                virt_mode = virt_raw.get("current_mode") or {}
+                if virt_mode.get("width") and virt_mode.get("height"):
+                    width = int(virt_mode["width"])
+                    height = int(virt_mode["height"])
+                else:
+                    width, height = parse_resolution(res_str)
+                raw_refresh_mhz = virt_mode.get("refresh")
+                if (
+                    isinstance(raw_refresh_mhz, (int, float))
+                    and not isinstance(raw_refresh_mhz, bool)
+                    and raw_refresh_mhz > 0
+                ):
+                    eff_fps = max(1, round(raw_refresh_mhz / 1000))
+                else:
+                    eff_fps = fps
+                eff_scale = float(virt_raw.get("scale", v_scale) or v_scale)
                 res = subprocess.run(
                     [
                         "swaymsg",
                         "output",
                         target,
                         "mode",
-                        f"{width}x{height}@{fps}Hz",
+                        f"{width}x{height}@{eff_fps}Hz",
                         "pos",
                         str(vx),
                         str(vy),
                         "scale",
-                        str(v_scale),
+                        str(eff_scale),
                         "enable",
                     ],
                     stdout=subprocess.DEVNULL,

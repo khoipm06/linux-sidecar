@@ -3,38 +3,43 @@
 [![CI](https://github.com/khoipm06/linux-sidecar/actions/workflows/ci.yml/badge.svg)](https://github.com/khoipm06/linux-sidecar/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
-[![Platform: Linux](https://img.shields.io/badge/platform-Linux%20(Wayland%20%7C%20X11)-lightgrey.svg)](#supported-environments)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux%20(KDE%20Wayland%20%7C%20Experimental%20wlroots%2FX11)-lightgrey.svg)](#supported-environments--scope-limits)
 
-Turn any tablet, laptop, phone, handheld, or spare PC into a **wireless extended display for Linux** — an open-source alternative to Apple Sidecar and Spacedesk built on virtual monitors, [Sunshine](https://github.com/LizardByte/Sunshine), and [Moonlight](https://github.com/moonlight-stream).
+Manage a **virtual extended display on Linux** over [Sunshine](https://github.com/LizardByte/Sunshine) and [Moonlight](https://github.com/moonlight-stream) — built primarily for **KDE Plasma 6 Wayland** hosts, with experimental backends for Hyprland, Sway, X11, and custom shell hooks.
 
-- **On-demand virtual monitor:** Dynamically spawns and places a virtual output (`right`, `left`, `above`, `below`) with automatic HiDPI scaling and rotation handling, then removes it on disconnect.
-- **Works with any Moonlight client:** Stream to an iPad, Android tablet, Steam Deck, Windows/macOS laptop, another Linux desktop, or a dedicated headless Linux KMS/EGLFS kiosk.
-- **Multi-compositor support:** Auto-detects KDE Plasma Wayland, Hyprland, Sway, X11 (`xrandr`), or user-defined hooks (`custom`).
-- **Zero Python dependencies:** Stdlib-only CLI and controller; optional GTK3 system tray indicator (`AyatanaAppIndicator3` or `AppIndicator3`).
+- **On-demand virtual monitor:** Spawns and positions a virtual output (`right`, `left`, `above`, `below`) with HiDPI scaling and rotation math, then removes it and normalizes physical coordinates on disconnect.
+- **Moonlight client orchestration:** Use `manual` mode with standard Moonlight apps (iPadOS, Android, Windows, macOS, Desktop Linux) or `ssh-systemd` mode to control a dedicated headless Linux KMS/EGLFS kiosk over SSH.
+- **Display-only input blocking:** Optional `disable_client_input` mode disables keyboard, mouse, and gamepad input in Sunshine (and can isolate `/dev/input` on headless Linux clients) when using the client strictly as a passive monitor.
+- **Zero Python dependencies:** Stdlib-only CLI and controller; optional GTK3 dashboard GUI and system tray (`AyatanaAppIndicator3` or `AppIndicator3`).
 
 ---
 
-## Supported Environments
+## Supported Environments & Scope Limits
 
 ### Host (Linux Desktop / Workstation)
 
-| Display Server / Compositor | Virtual Monitor Mechanism | Layout Tool | Sunshine `capture` | Status |
+| Display Server / Compositor | Virtual Monitor Mechanism | Layout Tool | Sunshine `capture` | Verification Level |
 |---|---|---|---|---|
-| **KDE Plasma 6 Wayland** | `krfb-virtualmonitor` | `kscreen-doctor` | `kwin` | Supported |
-| **Hyprland** | `hyprctl output create headless` | `hyprctl keyword monitor` | `wlr` | Experimental |
-| **Sway (wlroots)** | `swaymsg create_output` | `swaymsg output ...` | `wlr` | Experimental |
-| **X11 / Xorg** *(XFCE, i3, Cinnamon, MATE, etc.)* | `xrandr` + `cvt` on `VIRTUAL*` / dummy output | `xrandr` | `x11` | Experimental |
-| **Custom / GNOME Wayland / VKMS** | User hook (`backend_create_cmd`) | User hook | `automatic` | Experimental |
+| **KDE Plasma 6 Wayland** | `krfb-virtualmonitor` (`systemd-run --user`) | `kscreen-doctor` | `kwin` | **Verified on hardware** |
+| **Hyprland** | `hyprctl output create headless` | `hyprctl keyword monitor` | `wlr` | Experimental (mock-tested only) |
+| **Sway (wlroots)** | `swaymsg create_output` | `swaymsg output ...` | `wlr` | Experimental (mock-tested only) |
+| **X11 / Xorg** *(requires pre-configured virtual/dummy driver)* | `xrandr` + `cvt` on `VIRTUAL*` / dummy output | `xrandr` | `x11` | Experimental (mock-tested only) |
+| **Custom hooks** *(VKMS, scripts)* | User hook (`backend_create_cmd`) | User hook | `automatic` | Experimental (mock-tested only) |
 
-*Support note: `kde-wayland` and the optional `ssh-systemd` headless client path are verified on physical hardware; `hyprland`, `sway`, `x11`, `custom`, and `command` are verified against automated CLI/unit test harnesses and marked experimental pending community hardware reports.*
+### Explicit Limitations (Out of Scope Natively)
+
+- **GNOME Wayland (Mutter), COSMIC, Niri, River, Wayfire, labwc:** No built-in virtual monitor backend; requires external tooling via `display_backend = "custom"`.
+- **X11 virtual output creation:** The `x11` backend does not install or load a dummy display driver automatically; your Xorg session must already expose a `VIRTUAL*` or dummy connector (`xf86-video-dummy`, Intel `VirtualHeads`, `EVDI`, or `vkms`).
+- **Systemd requirement:** `kde-wayland` uses `systemd-run --user` / `systemctl --user`, and `ssh-systemd` requires `systemd` on the client. Non-systemd setups must use `custom` / `command` hooks or `manual` client mode.
+- **Network & Sunshine prerequisites:** Requires a working Sunshine installation with a capture backend matching your desktop, and LAN/VPN reachability between host and client.
 
 ### Client (Receiving Device)
 
-| Client Mode | Target Devices | How It Works | Status |
+| Client Mode | Target Devices | How It Works | Verification Level |
 |---|---|---|---|
-| **`manual`** *(default)* | Android, iPadOS, Steam Deck, Windows, macOS, Desktop Linux | Host starts virtual display + Sunshine; open Moonlight on any device and connect. | Supported |
-| **`ssh-systemd`** *(optional)* | Headless Linux laptop / mini-PC / SBC | Host triggers `systemctl start/stop` over SSH; Moonlight runs on KMS/DRM (`eglfs`) without X11/Wayland, and powers off the panel when idle. | Supported |
-| **`command`** *(optional)* | Non-systemd distros, ADB, Wake-on-LAN | Runs user-configured shell hooks for `start`, `stop`, and `status`. | Experimental |
+| **`manual`** *(default)* | Devices running a Moonlight client (iPadOS, Android, Steam Deck, Windows, macOS, Desktop Linux) | Host starts virtual display + Sunshine; open Moonlight on the client and connect. | **Supported** |
+| **`ssh-systemd`** *(optional)* | Headless Linux laptop / mini-PC / SBC with `systemd` + `moonlight-qt` | Host triggers `systemctl start/stop` over SSH; Moonlight runs on KMS/DRM (`eglfs`) without X11/Wayland, and powers off the panel when idle. | **Verified on hardware** |
+| **`command`** *(optional)* | Non-systemd Linux, ADB, Wake-on-LAN | Runs user-configured shell hooks for `start`, `stop`, and `status`. | Experimental (mock-tested only) |
 
 ---
 
@@ -119,7 +124,7 @@ global_prep_cmd = [{"do": "~/.config/sunshine/start-virtual.sh", "undo": "~/.con
 
 ### 4. Choose Your Client Setup
 
-#### Path A: Any Device with Moonlight (`manual` mode — default)
+#### Path A: Standard Moonlight Client (`manual` mode — default)
 1. Run `linux-sidecar on` (or click **Turn On Extended Display** in the system tray).
 2. Open **Moonlight** on your tablet, phone, handheld, or secondary PC, pair with the host once, and launch **Desktop**.
 3. Run `linux-sidecar off` when finished.
@@ -135,10 +140,12 @@ sudo ./scripts/install-client.sh \
   --user alice \
   --app-name Desktop \
   --screen-off-mode drm \
+  --disable-input \
   --install-sudoers
 ```
 
 - Pass the **Sunshine host computer name** (which Moonlight resolves via mDNS even when DHCP IPs change) or a static IP; if `--host-address` is omitted, `install-client.sh` attempts to auto-discover it via `_nvstream._tcp` mDNS or `Moonlight.conf`.
+- Pass `--disable-input` to omit the `input` supplementary group, set `QT_QPA_EGLFS_DISABLE_INPUT=1`, and isolate `/dev/input` (`InaccessiblePaths=-/dev/input`) on the client service when using it strictly as a passive monitor.
 - Add `--enable-boot-screen-off` if you also want the client panel powered off on boot.
 - On live installs (`--root /`), `install-client.sh` runs `loginctl enable-linger <user>` so `/run/user/<uid>` (`XDG_RUNTIME_DIR`) and user audio services persist after SSH exits.
 - Pair once from the client (`moonlight pair 192.168.1.10`) and authorize key-based SSH from the host (`ssh-copy-id alice@192.168.1.50`).
@@ -199,6 +206,7 @@ Stored at `$XDG_CONFIG_HOME/linux-sidecar/config.json` (override with `--config 
 | `client_start_cmd` | `""` | Shell command to start client (`command` mode) |
 | `client_stop_cmd` | `""` | Shell command to stop client (`command` mode) |
 | `client_status_cmd` | `""` | Shell command returning exit `0` when client is active (`command` mode) |
+| `disable_client_input` | `false` | Disable keyboard, mouse, and gamepad input from clients in `sunshine.conf` (display-only mode) |
 | `poll_interval_sec` | `30` | Tray status poll interval in seconds (`0` disables periodic polling) |
 
 ---

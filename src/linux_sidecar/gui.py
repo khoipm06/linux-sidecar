@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html
 import pathlib
+import shlex
 import shutil
 import signal
 import sys
@@ -27,6 +29,8 @@ from linux_sidecar.discover import (
     discover_lan_clients,
     find_sunshine_config_dir,
 )
+from linux_sidecar.icons import ICON_NAME_ACTIVE, icon_file_path
+from linux_sidecar.theme import sync_gtk_theme
 
 RESOLUTION_PRESETS = ("1920x1080", "2560x1440", "2560x1600", "1920x1200", "1280x800", "1280x720")
 
@@ -51,7 +55,12 @@ class SidecarWindow:
         self.controller = controller
         self.on_config_saved = on_config_saved
         self.standalone = standalone
+        self._lock = getattr(controller, "_lock", threading.RLock())
         self._busy = False
+        self._saving = False
+        self._refreshing = False
+        self._doctor_running = False
+        self._shown_once = False
         self._discovered: list[DiscoveredClient] = []
 
         if gtk_modules is not None:
@@ -60,16 +69,29 @@ class SidecarWindow:
             Gtk, GLib = _load_gtk()
         self.Gtk = Gtk
         self.GLib = GLib
+        self._theme_proxy = sync_gtk_theme(Gtk, GLib)
 
         self.window = Gtk.Window(title="Linux Sidecar")
-        self.window.set_default_size(640, 560)
+        self.window.set_default_size(860, 740)
         self.window.set_border_width(12)
-        self.window.set_icon_name("video-display")
+        self._apply_window_icon()
         self.window.connect("delete-event", self._on_delete_event)
 
         self._build_ui()
         self._load_form_from_config()
         self.refresh_status()
+        self.run_doctor_async()
+
+    def _apply_window_icon(self) -> None:
+        svg_path = icon_file_path(active=True)
+        set_from_file = getattr(self.window, "set_icon_from_file", None)
+        if svg_path.is_file() and set_from_file is not None:
+            try:
+                set_from_file(str(svg_path))
+                return
+            except Exception:
+                pass
+        self.window.set_icon_name(ICON_NAME_ACTIVE)
 
     def _build_ui(self) -> None:
         Gtk = self.Gtk
@@ -82,7 +104,8 @@ class SidecarWindow:
 
         title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.lbl_title = Gtk.Label()
-        self.lbl_title.set_markup(f"<b><big>Linux Sidecar</big></b>  <small>v{__version__}</small>")
+        ver = html.escape(__version__)
+        self.lbl_title.set_markup(f"<b><big>Linux Sidecar</big></b>  <small>v{ver}</small>")
         self.lbl_title.set_halign(Gtk.Align.START)
         self.lbl_banner = Gtk.Label(label="Checking status...")
         self.lbl_banner.set_halign(Gtk.Align.START)
@@ -126,41 +149,75 @@ class SidecarWindow:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.set_border_width(10)
 
+        # Place Host and Client summaries side-by-side so Diagnostics gets full vertical space.
+        summary_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        if hasattr(summary_row, "set_homogeneous"):
+            summary_row.set_homogeneous(True)
+
         host_frame = Gtk.Frame(label="Host Display & Sunshine")
         self.lbl_host_info = Gtk.Label(label="Loading...")
         self.lbl_host_info.set_halign(Gtk.Align.START)
-        self.lbl_host_info.set_margin_top(8)
-        self.lbl_host_info.set_margin_bottom(8)
+        self.lbl_host_info.set_line_wrap(True)
+        self.lbl_host_info.set_margin_top(6)
+        self.lbl_host_info.set_margin_bottom(6)
         self.lbl_host_info.set_margin_start(10)
         self.lbl_host_info.set_margin_end(10)
         self.lbl_host_info.set_selectable(True)
         host_frame.add(self.lbl_host_info)
-        box.pack_start(host_frame, False, False, 0)
+        summary_row.pack_start(host_frame, True, True, 0)
 
         client_frame = Gtk.Frame(label="Client & Stream Verification")
         self.lbl_client_info = Gtk.Label(label="Loading...")
         self.lbl_client_info.set_halign(Gtk.Align.START)
-        self.lbl_client_info.set_margin_top(8)
-        self.lbl_client_info.set_margin_bottom(8)
+        self.lbl_client_info.set_line_wrap(True)
+        self.lbl_client_info.set_margin_top(6)
+        self.lbl_client_info.set_margin_bottom(6)
         self.lbl_client_info.set_margin_start(10)
         self.lbl_client_info.set_margin_end(10)
         self.lbl_client_info.set_selectable(True)
         client_frame.add(self.lbl_client_info)
-        box.pack_start(client_frame, False, False, 0)
+        summary_row.pack_start(client_frame, True, True, 0)
+        box.pack_start(summary_row, False, False, 0)
 
         diag_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        btn_doctor = Gtk.Button(label="Run Full Doctor Check")
-        btn_doctor.connect("clicked", lambda _w: self.run_doctor_async())
-        diag_bar.pack_start(btn_doctor, False, False, 0)
+        self.btn_doctor = Gtk.Button(label="Run Full Doctor Check")
+        self.btn_doctor.connect("clicked", lambda _w: self.run_doctor_async())
+        diag_bar.pack_start(self.btn_doctor, False, False, 0)
         box.pack_start(diag_bar, False, False, 0)
 
+        doctor_frame = Gtk.Frame(label="Environment Diagnostics (doctor)")
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scrolled.set_min_content_height(380)
+        if hasattr(scrolled, "set_vexpand"):
+            scrolled.set_vexpand(True)
+        scrolled.set_hexpand(True)
+        shadow_type = getattr(Gtk, "ShadowType", None)
+        if shadow_type is not None and hasattr(scrolled, "set_shadow_type"):
+            scrolled.set_shadow_type(shadow_type.IN)
+
         self.txt_doctor = Gtk.TextView()
         self.txt_doctor.set_editable(False)
         self.txt_doctor.set_monospace(True)
+        if hasattr(self.txt_doctor, "set_cursor_visible"):
+            self.txt_doctor.set_cursor_visible(False)
+        wrap_mode = getattr(Gtk, "WrapMode", None)
+        if wrap_mode is not None and hasattr(self.txt_doctor, "set_wrap_mode"):
+            self.txt_doctor.set_wrap_mode(wrap_mode.WORD_CHAR)
+        for margin_setter, val in (
+            ("set_left_margin", 8),
+            ("set_right_margin", 8),
+            ("set_top_margin", 6),
+            ("set_bottom_margin", 6),
+        ):
+            if hasattr(self.txt_doctor, margin_setter):
+                getattr(self.txt_doctor, margin_setter)(val)
+        self.txt_doctor.get_buffer().set_text("Running diagnostics...")
+
         scrolled.add(self.txt_doctor)
-        box.pack_start(scrolled, True, True, 0)
+        doctor_frame.add(scrolled)
+        box.pack_start(doctor_frame, True, True, 0)
+        self.doctor_scrolled = scrolled
         return box
 
     def _build_display_tab(self) -> Any:
@@ -181,7 +238,7 @@ class SidecarWindow:
         self._add_row(grid, row, "Resolution (WxH):", self.cmb_resolution)
         row += 1
 
-        self.spn_refresh = Gtk.SpinButton.new_with_range(30, 240, 1)
+        self.spn_refresh = Gtk.SpinButton.new_with_range(1, 480, 1)
         self._add_row(grid, row, "Refresh Rate (Hz):", self.spn_refresh)
         row += 1
 
@@ -201,7 +258,7 @@ class SidecarWindow:
         self._add_row(grid, row, "Sunshine Service:", self.ent_sunshine)
         row += 1
 
-        btn_sun = Gtk.Button(label="Configure Sunshine Automatically (capture + prep_cmd)")
+        btn_sun = Gtk.Button(label="Configure Sunshine Automatically (capture + prep_cmd + input)")
         btn_sun.connect("clicked", self._on_configure_sunshine)
         grid.attach(btn_sun, 1, row, 1, 1)
         return grid
@@ -217,6 +274,11 @@ class SidecarWindow:
             self.cmb_client_mode.append_text(m)
         self.cmb_client_mode.connect("changed", lambda _w: self._update_mode_sensitivity())
         self._add_row(mode_grid, 0, "Client Mode:", self.cmb_client_mode)
+
+        self.chk_disable_input = Gtk.CheckButton(
+            label="Disable client input (display-only mode: block keyboard, mouse & gamepad)"
+        )
+        mode_grid.attach(self.chk_disable_input, 1, 1, 1, 1)
         outer.pack_start(mode_grid, False, False, 0)
 
         # LAN Discovery box
@@ -281,6 +343,14 @@ class SidecarWindow:
         grid.attach(lbl, 0, row, 1, 1)
         grid.attach(widget, 1, row, 1, 1)
 
+    def _set_feedback(self, message: str, is_error: bool = False) -> None:
+        ctx = self.lbl_feedback.get_style_context()
+        if is_error:
+            ctx.add_class("error")
+        elif hasattr(ctx, "remove_class"):
+            ctx.remove_class("error")
+        self.lbl_feedback.set_text(message)
+
     @staticmethod
     def _set_combo_active(combo: Any, options: tuple[str, ...], value: str) -> None:
         if value in options:
@@ -289,8 +359,9 @@ class SidecarWindow:
             combo.set_active(0)
 
     def _load_form_from_config(self) -> None:
-        cfg = load_config(self.controller.config_path)
-        self.controller.config = cfg
+        with self._lock:
+            cfg = load_config(self.controller.config_path)
+            self.controller.config = cfg
 
         self._set_combo_active(self.cmb_backend, VALID_BACKENDS, str_field(cfg, "display_backend", "auto"))
         res_entry = self.cmb_resolution.get_child()
@@ -305,6 +376,7 @@ class SidecarWindow:
             VALID_CLIENT_MODES,
             str_field(cfg, "client_mode", "manual"),
         )
+        self.chk_disable_input.set_active(bool(cfg.get("disable_client_input", False)))
         self.ent_client_name.set_text(str_field(cfg, "client_name", "Remote Display"))
         self.ent_client_host.set_text(str_field(cfg, "client_host"))
         self.ent_client_user.set_text(str_field(cfg, "client_user"))
@@ -324,7 +396,8 @@ class SidecarWindow:
         self.cmd_grid.set_sensitive(mode == "command")
 
     def _collect_config_from_form(self) -> dict[str, Any]:
-        cfg = self.controller.config.copy()
+        with self._lock:
+            cfg = self.controller.config.copy()
         cfg["display_backend"] = self.cmb_backend.get_active_text() or "auto"
         cfg["resolution"] = self.cmb_resolution.get_child().get_text().strip()
         cfg["refresh_rate"] = int(self.spn_refresh.get_value())
@@ -333,6 +406,7 @@ class SidecarWindow:
         cfg["sunshine_service"] = self.ent_sunshine.get_text().strip() or "auto"
 
         cfg["client_mode"] = self.cmb_client_mode.get_active_text() or "manual"
+        cfg["disable_client_input"] = bool(self.chk_disable_input.get_active())
         cfg["client_name"] = self.ent_client_name.get_text().strip() or "Remote Display"
         cfg["client_host"] = self.ent_client_host.get_text().strip()
         cfg["client_user"] = self.ent_client_user.get_text().strip()
@@ -347,17 +421,58 @@ class SidecarWindow:
         return cfg
 
     def _on_save_clicked(self, _widget: Any) -> None:
+        if self._saving:
+            return
+        with self._lock:
+            prev_disable_input = bool(self.controller.config.get("disable_client_input", False))
         cfg = self._collect_config_from_form()
         errors = validate_config(cfg, require_client=False)
         if errors:
-            self.lbl_feedback.set_markup(f"<span foreground='red'>Error: {errors[0]}</span>")
+            self._set_feedback(f"Error: {errors[0]}", is_error=True)
             return
-        save_config(self.controller.config_path, cfg)
-        self.controller.config = cfg
-        self.lbl_feedback.set_text(f"Saved to {self.controller.config_path}")
+        try:
+            with self._lock:
+                save_config(self.controller.config_path, cfg)
+                self.controller.config = cfg
+        except OSError as exc:
+            self._set_feedback(f"Failed to save configuration: {exc}", is_error=True)
+            return
+
+        base_feedback = f"Saved to {self.controller.config_path}"
+        disable_input = bool(cfg["disable_client_input"])
+        if disable_input != prev_disable_input:
+            self._saving = True
+            self.btn_save.set_sensitive(False)
+            self._set_feedback(
+                f"{base_feedback} — applying Sunshine client input policy...",
+                is_error=False,
+            )
+
+            def worker() -> None:
+                try:
+                    ok, policy_msg = self.controller.apply_sunshine_input_policy(disable_input)
+                except Exception as exc:
+                    ok, policy_msg = False, str(exc)
+                self.GLib.idle_add(self._finish_save_policy, base_feedback, ok, policy_msg)
+
+            threading.Thread(target=worker, daemon=True).start()
+            return
+
+        self._set_feedback(base_feedback, is_error=False)
         if self.on_config_saved:
             self.on_config_saved()
         self.refresh_status()
+        self.run_doctor_async()
+
+    def _finish_save_policy(self, base_feedback: str, ok: bool, policy_msg: str) -> bool:
+        self._saving = False
+        self.btn_save.set_sensitive(True)
+        self._set_feedback(f"{base_feedback} — {policy_msg}", is_error=not ok)
+        if self.on_config_saved:
+            self.on_config_saved()
+        self.refresh_status()
+        self.run_doctor_async()
+        return False
 
     def _on_configure_sunshine(self, _widget: Any) -> None:
         cfg = self._collect_config_from_form()
@@ -366,12 +481,25 @@ class SidecarWindow:
         conf_file = find_sunshine_config_dir() / "sunshine.conf"
         fallback_cli = str(pathlib.Path.home() / ".local" / "bin" / "linux-sidecar")
         cli_path = shutil.which("linux-sidecar") or fallback_cli
-        start_hook = (
-            f"{cli_path} hook start --width ${{SUNSHINE_CLIENT_WIDTH}} "
-            f"--height ${{SUNSHINE_CLIENT_HEIGHT}} --fps ${{SUNSHINE_CLIENT_FPS}}"
+        quoted_cli = shlex.quote(cli_path)
+        disable_input = bool(cfg.get("disable_client_input", False))
+        try:
+            configure_sunshine_conf(
+                conf_file,
+                capture,
+                f"{quoted_cli} hook start",
+                f"{quoted_cli} hook stop",
+                disable_input=disable_input,
+            )
+        except OSError as exc:
+            self._set_feedback(f"Failed to update {conf_file}: {exc}", is_error=True)
+            return
+        input_label = "disabled" if disable_input else "enabled"
+        self._set_feedback(
+            f"Updated {conf_file} (capture = {capture}, client input = {input_label}). "
+            "Restart Sunshine if currently running.",
+            is_error=False,
         )
-        configure_sunshine_conf(conf_file, capture, start_hook, f"{cli_path} hook stop")
-        self.lbl_feedback.set_text(f"Updated {conf_file} (capture = {capture})")
         self.run_doctor_async()
 
     def _on_scan_clicked(self, _widget: Any) -> None:
@@ -427,7 +555,10 @@ class SidecarWindow:
             if c.hostname:
                 self.ent_client_name.set_text(c.hostname)
             self._update_mode_sensitivity()
-            self.lbl_feedback.set_text(f"Selected {c.hostname} ({c.ip}). Click 'Save & Apply' to persist.")
+            self._set_feedback(
+                f"Selected {c.hostname} ({c.ip}). Click 'Save & Apply' to persist.",
+                is_error=False,
+            )
 
     def _on_toggle_clicked(self, _widget: Any) -> None:
         if self._busy:
@@ -438,8 +569,9 @@ class SidecarWindow:
 
         def worker() -> None:
             try:
-                self.controller.reload_config()
-                ok, msg = self.controller.toggle_screen(verbose=False)
+                with self._lock:
+                    self.controller.reload_config()
+                    ok, msg = self.controller.toggle_screen(verbose=False)
             except Exception as exc:
                 ok, msg = False, str(exc)
             self.GLib.idle_add(self._after_toggle, ok, msg)
@@ -449,21 +581,36 @@ class SidecarWindow:
     def _after_toggle(self, ok: bool, msg: str) -> bool:
         self._busy = False
         self.btn_toggle.set_sensitive(True)
-        self.lbl_feedback.set_text(msg if ok else f"Error: {msg}")
+        self._set_feedback(msg if ok else f"Error: {msg}", is_error=not ok)
         self.refresh_status()
         if self.on_config_saved:
             self.on_config_saved()
         return False
 
     def refresh_status(self) -> None:
+        if self._refreshing:
+            return
+        self._refreshing = True
+
         def worker() -> None:
-            self.controller.reload_config()
-            st = self.controller.get_status()
+            try:
+                with self._lock:
+                    self.controller.reload_config()
+                st = self.controller.get_status()
+            except Exception as exc:
+                self.GLib.idle_add(self._apply_status_error, str(exc))
+                return
             self.GLib.idle_add(self._apply_status, st)
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _apply_status_error(self, message: str) -> bool:
+        self._refreshing = False
+        self._set_feedback(f"Status refresh failed: {message}", is_error=True)
+        return False
+
     def _apply_status(self, st: dict[str, Any]) -> bool:
+        self._refreshing = False
         active = st["virtual_active"]
         self.btn_toggle.set_label("Turn Off" if active else "Turn On")
 
@@ -490,7 +637,7 @@ class SidecarWindow:
         )
 
         if st["client_mode"] == "manual":
-            client_text = "Mode: manual — Connect via Moonlight on any device (tablet, phone, PC)"
+            client_text = "Mode: manual — Connect via Moonlight on a client device"
         elif st["client_mode"] == "command":
             client_text = f"Mode: command — {st['service_state']} ({st['display_state']})"
         elif not st["client_host"]:
@@ -509,14 +656,26 @@ class SidecarWindow:
         return False
 
     def run_doctor_async(self) -> None:
+        if self._doctor_running:
+            return
+        self._doctor_running = True
+        self.btn_doctor.set_sensitive(False)
+
         def worker() -> None:
-            report = self.controller.run_doctor()
-            text = self.controller.format_doctor_text(report)
+            try:
+                with self._lock:
+                    self.controller.reload_config()
+                report = self.controller.run_doctor()
+                text = self.controller.format_doctor_text(report)
+            except Exception as exc:
+                text = f"Doctor check failed: {exc}"
             self.GLib.idle_add(self._apply_doctor_text, text)
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_doctor_text(self, text: str) -> bool:
+        self._doctor_running = False
+        self.btn_doctor.set_sensitive(True)
         buf = self.txt_doctor.get_buffer()
         buf.set_text(text)
         return False
@@ -529,9 +688,11 @@ class SidecarWindow:
         return True
 
     def present(self) -> None:
-        self._load_form_from_config()
-        self.refresh_status()
-        self.run_doctor_async()
+        if self._shown_once:
+            self._load_form_from_config()
+            self.refresh_status()
+            self.run_doctor_async()
+        self._shown_once = True
         self.window.show_all()
         self._update_mode_sensitivity()
         self.window.present()
