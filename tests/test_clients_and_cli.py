@@ -12,7 +12,11 @@ from unittest.mock import patch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from linux_sidecar import cli
-from linux_sidecar.clients.ssh_systemd import format_service_state, parse_remote_status_output
+from linux_sidecar.clients.ssh_systemd import (
+    format_display_state,
+    format_service_state,
+    parse_remote_status_output,
+)
 
 
 def write_exec(directory: pathlib.Path, name: str, body: str) -> pathlib.Path:
@@ -205,17 +209,21 @@ echo "systemctl $*" >> "{log_file}"
     def test_parse_remote_status_output_and_service_state(self) -> None:
         parsed = parse_remote_status_output(
             "service_state=active\nbacklight_device=bl0\nbacklight_power=0\n"
-            "drm_status=connected\ndrm_dpms=On\nexec_target=192.0.2.99\n"
-            "moonlight_sockets=0\nmoonlight_error=Failed to connect to 192.0.2.99\nsudo_ok=yes\n"
+            "drm_status=connected\ndrm_enabled=enabled\ndrm_dpms=On\nexec_target=192.0.2.99\n"
+            "moonlight_sockets=0\nmoonlight_streaming=0\n"
+            "moonlight_error=Failed to connect to 192.0.2.99\nsudo_ok=yes\n"
         )
         self.assertEqual(parsed["backlight_device"], "bl0")
         self.assertEqual(parsed["exec_target"], "192.0.2.99")
+        self.assertEqual(format_display_state(parsed), "ON (bl0, DRM enabled)")
         self.assertEqual(
             format_service_state(parsed),
             "active (disconnected: Failed to connect to 192.0.2.99)",
         )
-        parsed["moonlight_sockets"] = "2"
-        self.assertEqual(format_service_state(parsed), "active (streaming)")
+        parsed["moonlight_error"] = ""
+        parsed["moonlight_sockets"] = "3"
+        parsed["moonlight_streaming"] = "1"
+        self.assertEqual(format_service_state(parsed), "active (streaming, 3 sockets)")
 
 
 if __name__ == "__main__":

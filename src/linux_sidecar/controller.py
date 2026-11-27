@@ -271,6 +271,8 @@ class SidecarController:
             "client_service": client_info.get("client_service", ""),
             "client_online": bool(client_info.get("online", False)),
             "service_state": client_info.get("service_state", "unknown"),
+            "moonlight_streaming": bool(client_info.get("moonlight_streaming", False)),
+            "moonlight_sockets": client_info.get("moonlight_sockets", "0"),
             "exec_target": exec_target,
             "target_mismatch": target_mismatch,
             "sudo_ok": client_info.get("sudo_ok", "unknown"),

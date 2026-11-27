@@ -161,6 +161,7 @@ linux-sidecar discover           # Scan LAN for Sunshine hosts and reachable SSH
 linux-sidecar setup              # Auto-detect backend, scan clients, and configure Sunshine
 linux-sidecar config             # Print config path and current JSON (--edit to open)
 linux-sidecar init               # Run setup wizard or update specific config flags
+linux-sidecar gui                # Open GTK3 dashboard and settings window
 linux-sidecar tray               # Launch GTK3 system tray indicator (or linux-sidecar-tray)
 ```
 

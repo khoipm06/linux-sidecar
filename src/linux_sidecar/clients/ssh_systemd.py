@@ -36,9 +36,11 @@ def parse_remote_status_output(stdout: str) -> dict[str, str]:
         "backlight_device": "none",
         "backlight_power": "unknown",
         "drm_status": "unknown",
+        "drm_enabled": "unknown",
         "drm_dpms": "unknown",
         "exec_target": "",
         "moonlight_sockets": "0",
+        "moonlight_streaming": "0",
         "moonlight_error": "",
         "sudo_ok": "unknown",
     }
@@ -55,6 +57,7 @@ def parse_remote_status_output(stdout: str) -> dict[str, str]:
 
 def format_display_state(remote: dict[str, str]) -> str:
     drm_status = remote.get("drm_status", "unknown")
+    drm_enabled = remote.get("drm_enabled", "unknown")
     drm_dpms = remote.get("drm_dpms", "unknown")
     bl_power = remote.get("backlight_power", "unknown")
     bl_dev = remote.get("backlight_device", "none")
@@ -66,7 +69,11 @@ def format_display_state(remote: dict[str, str]) -> str:
     if bl_power == "0":
         if drm_dpms.lower() == "off":
             return "BLANKED (DPMS off)"
+        if drm_enabled == "enabled":
+            return f"ON ({bl_dev}, DRM enabled)"
         return f"ON ({bl_dev})"
+    if drm_enabled == "enabled" and drm_dpms.lower() == "on":
+        return "ON (DRM enabled)"
     if drm_dpms != "unknown":
         return f"DPMS {drm_dpms}"
     return "unknown"
@@ -80,11 +87,16 @@ def format_service_state(remote: dict[str, str]) -> str:
         sockets = int(remote.get("moonlight_sockets", "0"))
     except ValueError:
         sockets = 0
+    streaming = remote.get("moonlight_streaming", "0") == "1"
     err = remote.get("moonlight_error", "")
-    if sockets > 0:
-        return "active (streaming)"
     if err:
         return f"active (disconnected: {err})"
+    if streaming and sockets > 0:
+        return f"active (streaming, {sockets} sockets)"
+    if streaming:
+        return "active (streaming)"
+    if sockets > 0:
+        return f"active (connecting, {sockets} sockets)"
     return "active"
 
 
@@ -161,7 +173,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 )
 
             drm_snippet = (
-                'drm_st=unknown; drm_dpms=unknown; drm_c=""; '
+                'drm_st=unknown; drm_en=unknown; drm_dpms=unknown; drm_c=""; '
                 'if [ -r /run/linux-sidecar/drm_connector ]; then '
                 'saved_c=$(cat /run/linux-sidecar/drm_connector 2>/dev/null || true); '
                 'case "$saved_c" in ""|*/*) ;; *) '
@@ -182,6 +194,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'fi; '
                 'if [ -n "$drm_c" ]; then '
                 'drm_st=$(cat "$drm_c/status" 2>/dev/null || echo unknown); '
+                'drm_en=$(cat "$drm_c/enabled" 2>/dev/null || echo unknown); '
                 'drm_dpms=$(cat "$drm_c/dpms" 2>/dev/null || echo unknown); '
                 'fi'
             )
@@ -199,14 +212,21 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'awk -F"stream " "/^ExecStart=/ && /stream / {split(\\$2, a, / /); print a[1]; exit}"); '
                 'socks=0; '
                 'if command -v ss >/dev/null 2>&1; then '
-                'socks=$(ss -tunp 2>/dev/null | grep -c "moonlight" || true); '
+                'socks=$(ss -tunap 2>/dev/null | grep -c "moonlight" || true); '
                 'fi; '
-                'ml_err=""; '
-                'if [ "$svc" = "active" ] && [ "$socks" = "0" ] && '
-                'command -v journalctl >/dev/null 2>&1; then '
-                f'ml_err=$(journalctl -u {q_svc} -n 10 --no-pager 2>/dev/null | '
-                'grep -iE "Failed to connect|Connection refused|timed out" | tail -n 1 | '
-                'sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
+                'ml_stream=0; ml_err=""; '
+                'if [ "$svc" = "active" ] && command -v journalctl >/dev/null 2>&1; then '
+                f'inv=$(systemctl show -p InvocationID --value {q_svc} 2>/dev/null || true); '
+                'if [ -n "$inv" ]; then '
+                'jlog=$(journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager 2>/dev/null '
+                '| tail -n 60 || true); '
+                'if printf "%s\\n" "$jlog" | '
+                'grep -qE "Decoded frame|EGLRenderer|KMSDRM|Received first audio packet"; then '
+                'ml_stream=1; fi; '
+                'ml_err=$(printf "%s\\n" "$jlog" | '
+                'grep -iE "Failed to connect|Connection refused|timed out|No connected display" | '
+                'tail -n 1 | sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
+                'fi; '
                 'fi; '
                 f'{sudo_check}'
             )
@@ -218,9 +238,10 @@ class SshSystemdClientAdapter(ClientAdapter):
                 f'{drm_snippet}; '
                 f'{extra_snippet}; '
                 'printf "service_state=%s\\nbacklight_device=%s\\nbacklight_power=%s\\n'
-                'drm_status=%s\\ndrm_dpms=%s\\nexec_target=%s\\nmoonlight_sockets=%s\\n'
-                'moonlight_error=%s\\nsudo_ok=%s\\n" '
-                '"$svc" "$bl_dev" "$bl_pow" "$drm_st" "$drm_dpms" "$exec_t" "$socks" "$ml_err" "$sudo_ok"'
+                'drm_status=%s\\ndrm_enabled=%s\\ndrm_dpms=%s\\nexec_target=%s\\n'
+                'moonlight_sockets=%s\\nmoonlight_streaming=%s\\nmoonlight_error=%s\\nsudo_ok=%s\\n" '
+                '"$svc" "$bl_dev" "$bl_pow" "$drm_st" "$drm_en" "$drm_dpms" "$exec_t" '
+                '"$socks" "$ml_stream" "$ml_err" "$sudo_ok"'
             )
             remote_probe = f"sh -c {shlex.quote(probe_script)}"
             timeout = min(int(self.config.get("ssh_timeout_sec", 3)), 5)
@@ -245,9 +266,11 @@ class SshSystemdClientAdapter(ClientAdapter):
             "backlight_device": remote_info["backlight_device"],
             "backlight_power": remote_info["backlight_power"],
             "drm_status": remote_info["drm_status"],
+            "drm_enabled": remote_info["drm_enabled"],
             "drm_dpms": remote_info["drm_dpms"],
             "exec_target": remote_info["exec_target"],
             "moonlight_sockets": remote_info["moonlight_sockets"],
+            "moonlight_streaming": remote_info["moonlight_streaming"] == "1",
             "moonlight_error": remote_info["moonlight_error"],
             "sudo_ok": remote_info["sudo_ok"],
             "display_state": format_display_state(remote_info),

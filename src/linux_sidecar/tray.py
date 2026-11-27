@@ -66,6 +66,7 @@ class SidecarTray:
 
         self.is_busy = False
         self.is_refreshing = False
+        self._window: Any = None
         self._poll_timer_id: int | None = None
         self._poll_interval: int = self._parse_poll_interval(self.controller.config)
         self.build_menu()
@@ -132,6 +133,10 @@ class SidecarTray:
         self.item_refresh = self.Gtk.MenuItem(label="Refresh Status")
         self.item_refresh.connect("activate", lambda _w: self.refresh_status(send_notification=True))
         menu.append(self.item_refresh)
+
+        self.item_gui = self.Gtk.MenuItem(label="Open Dashboard & Settings...")
+        self.item_gui.connect("activate", self._on_gui_clicked)
+        menu.append(self.item_gui)
 
         self.item_config = self.Gtk.MenuItem(label="Open Config File")
         self.item_config.connect("activate", self._on_config_clicked)
@@ -275,6 +280,18 @@ class SidecarTray:
                 icon="video-display" if active else "preferences-desktop-display",
             )
         return False
+
+    def _on_gui_clicked(self, _widget: Any) -> None:
+        from linux_sidecar.gui import SidecarWindow
+
+        if self._window is None:
+            self._window = SidecarWindow(
+                self.controller,
+                on_config_saved=lambda: self.refresh_status(send_notification=False),
+                standalone=False,
+                gtk_modules=(self.Gtk, self.GLib),
+            )
+        self._window.present()
 
     def _on_config_clicked(self, _widget: Any) -> None:
         if not self.controller.config_path.exists():

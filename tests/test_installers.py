@@ -72,7 +72,7 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertIn("0.1.7", ver.stdout)
+            self.assertIn("0.1.8", ver.stdout)
 
     def test_install_client_staged_root_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

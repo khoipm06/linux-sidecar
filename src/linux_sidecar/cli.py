@@ -31,6 +31,7 @@ from linux_sidecar.discover import (
     discover_sunshine_hosts,
     find_sunshine_config_dir,
 )
+from linux_sidecar.gui import launch_gui
 from linux_sidecar.tray import SidecarTray
 
 
@@ -350,6 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hook_start.add_argument("--fps", type=int, default=None)
     hook_sub.add_parser("stop", help="Destroy virtual display and normalize physical layout.")
 
+    sub.add_parser("gui", help="Open GTK3 dashboard and settings window.")
     sub.add_parser("tray", help="Run system tray indicator (requires GTK3 and AppIndicator3).")
     return parser
 
@@ -439,6 +441,9 @@ def main(argv: list[str] | None = None, default_command: str | None = None) -> i
         print(f"Config path: {config_path}")
         print(json.dumps(cfg, indent=2))
         return 0
+
+    if args.command == "gui":
+        return launch_gui(controller)
 
     if args.command == "tray":
         tray = SidecarTray(controller)

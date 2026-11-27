@@ -3,11 +3,15 @@ Type=Application
 Name=Linux Sidecar
 GenericName=Wireless Extended Display
 Comment=Manage a wireless extended display over Sunshine and Moonlight
-Exec={{BIN_PATH}} tray
+Exec={{BIN_PATH}} gui
 Icon=video-display
 Terminal=false
 Categories=Utility;Settings;HardwareSettings;
-Actions=TurnOn;TurnOff;Toggle;
+Actions=Tray;TurnOn;TurnOff;Toggle;
+
+[Desktop Action Tray]
+Name=Start System Tray
+Exec={{BIN_PATH}} tray
 
 [Desktop Action TurnOn]
 Name=Turn On Extended Display

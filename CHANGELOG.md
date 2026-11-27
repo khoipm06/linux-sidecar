@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.8] - 2026-11-27
+
+### Added
+- GTK3 Dashboard & Settings GUI (`linux-sidecar gui`, also accessible from the tray menu **"Open Dashboard & Settings..."** and desktop launcher) with live status/doctor view, display/layout controls, Sunshine auto-configuration, and interactive LAN client discovery.
+- Client-side stream verification in `ssh-systemd` status checks using `ss -tunap`, current systemd invocation logs (`_SYSTEMD_INVOCATION_ID`), and DRM connector `enabled`/`dpms` state (`active (streaming, N sockets)` vs `active (disconnected)`).
+
 ## [0.1.7] - 2026-11-27
 
 ### Added
