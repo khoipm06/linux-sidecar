@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
+from collections.abc import Collection
 from typing import Any
 
 from linux_sidecar.config import str_field
@@ -142,3 +144,94 @@ def restart_sunshine_service(cfg: dict[str, Any]) -> tuple[bool, str]:
     if res.returncode != 0:
         return False, res.stderr.strip() or f"Failed to restart {unit}."
     return True, f"Restarted Sunshine service '{unit}'."
+
+
+def _coerce_pw_id(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def detect_sunshine_captured_output(known_outputs: Collection[str] | None = None) -> str | None:
+    """Return the compositor output linked into Sunshine's PipeWire video stream, if detectable."""
+    if not shutil.which("pw-dump"):
+        return None
+    try:
+        res = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    try:
+        objects = json.loads(res.stdout)
+    except ValueError:
+        return None
+    if not isinstance(objects, list):
+        return None
+
+    nodes_by_id: dict[int, dict[str, Any]] = {}
+    sunshine_video_ids: set[int] = set()
+    for obj in objects:
+        if not isinstance(obj, dict):
+            continue
+        obj_id = _coerce_pw_id(obj.get("id"))
+        if obj_id is None:
+            continue
+        info = obj.get("info") or {}
+        if not isinstance(info, dict):
+            continue
+        props = info.get("props") or {}
+        if not isinstance(props, dict):
+            continue
+        obj_type = obj.get("type")
+        if obj_type != "PipeWire:Interface:Node" and (obj_type is not None or "media.class" not in props):
+            continue
+        nodes_by_id[obj_id] = obj
+        if info.get("state") == "running" and props.get("media.class") == "Stream/Input/Video":
+            identity = f"{props.get('node.name', '')} {props.get('application.name', '')}".lower()
+            if "sunshine" in identity:
+                sunshine_video_ids.add(obj_id)
+
+    if not sunshine_video_ids:
+        return None
+
+    allowed = {name for name in (known_outputs or ()) if name}
+    for obj in objects:
+        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Link":
+            continue
+        info = obj.get("info") or {}
+        if not isinstance(info, dict):
+            continue
+        if info.get("state") not in ("active", None):
+            continue
+        props = info.get("props") or {}
+        if not isinstance(props, dict):
+            continue
+        in_node = _coerce_pw_id(props.get("link.input.node"))
+        out_node = _coerce_pw_id(props.get("link.output.node"))
+        if in_node is None or out_node is None or in_node not in sunshine_video_ids:
+            continue
+        src = nodes_by_id.get(out_node)
+        if not src:
+            continue
+        src_info = src.get("info") or {}
+        if src_info.get("state") != "running":
+            continue
+        src_props = src_info.get("props") or {}
+        if src_props.get("media.class") != "Stream/Output/Video":
+            continue
+        media_name = str(src_props.get("media.name") or "")
+        if not media_name.startswith("kwin-screencast-"):
+            continue
+        target = media_name[len("kwin-screencast-") :]
+        if not target or (allowed and target not in allowed):
+            continue
+        return target
+    return None

@@ -31,6 +31,7 @@ from linux_sidecar.discover import (
 from linux_sidecar.icons import notification_icon
 from linux_sidecar.layout import logical_size
 from linux_sidecar.sunshine import (
+    detect_sunshine_captured_output,
     detect_sunshine_service,
     ensure_sunshine_running,
     is_sunshine_running,
@@ -148,6 +149,18 @@ class SidecarController:
         backend.arrange(previously_disabled)
 
         adapter = create_client_adapter(self.config)
+        virtual_name = backend.virtual_output_name()
+        if was_active and adapter.mode != "manual":
+            known_outputs = {o.name for o in backend.list_outputs()} | {virtual_name}
+            captured = detect_sunshine_captured_output(known_outputs)
+            if captured and captured != virtual_name:
+                if verbose:
+                    print(
+                        f"Sunshine is capturing '{captured}' instead of '{virtual_name}'; "
+                        "reconnecting client..."
+                    )
+                adapter.stop()
+
         if verbose:
             print(f"[3/3] Preparing client ({adapter.mode})...")
         client_ok, client_msg = adapter.start()
@@ -282,10 +295,12 @@ class SidecarController:
         virtual_active = bool(backend and backend.is_available() and backend.is_active())
 
         physical_displays: list[dict[str, Any]] = []
+        known_outputs: set[str] = {virtual_output}
         actual_resolution = str_field(cfg, "resolution", "1920x1080")
         actual_pos: tuple[int, int] | None = None
         if backend and backend.is_available():
             for o in backend.list_outputs():
+                known_outputs.add(o.name)
                 if o.name == virtual_output:
                     lw, lh = logical_size(o)
                     if lw > 0 and lh > 0:
@@ -298,6 +313,11 @@ class SidecarController:
                     "enabled": o.enabled,
                     "priority": o.priority,
                 })
+
+        captured_output = detect_sunshine_captured_output(known_outputs) if virtual_active else None
+        capture_mismatch = bool(
+            captured_output and virtual_active and captured_output != virtual_output
+        )
 
         adapter = create_client_adapter(cfg)
         client_info = adapter.status()
@@ -313,6 +333,8 @@ class SidecarController:
             "sunshine_capture": backend.sunshine_capture_hint() if backend else "automatic",
             "virtual_output": virtual_output,
             "virtual_active": virtual_active,
+            "captured_output": captured_output,
+            "capture_mismatch": capture_mismatch,
             "resolution": actual_resolution,
             "actual_pos": list(actual_pos) if actual_pos is not None else None,
             "refresh_rate": int(cfg.get("refresh_rate", 60)),
@@ -345,6 +367,20 @@ class SidecarController:
             )
         else:
             lines.append("Virtual Monitor : INACTIVE")
+
+        captured = status.get("captured_output")
+        if captured:
+            if status.get("capture_mismatch"):
+                lines.append(
+                    f"Sunshine Capture: {captured} (MISMATCH: expected {status['virtual_output']})"
+                )
+                lines.append(
+                    f"Warning         : Sunshine is capturing '{captured}' instead of "
+                    f"'{status['virtual_output']}' (client mirrors host). "
+                    "Run 'linux-sidecar on' or reconnect client."
+                )
+            else:
+                lines.append(f"Sunshine Capture: {captured}")
 
         lines.append("Physical Displays:")
         if status["physical_displays"]:

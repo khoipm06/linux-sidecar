@@ -17,6 +17,8 @@ from linux_sidecar.clients.ssh_systemd import (
     format_service_state,
     parse_remote_status_output,
 )
+from linux_sidecar.controller import SidecarController
+from linux_sidecar.sunshine import detect_sunshine_captured_output
 
 
 def write_exec(directory: pathlib.Path, name: str, body: str) -> pathlib.Path:
@@ -256,6 +258,178 @@ echo "systemctl $*" >> "{log_file}"
                 env,
             )
             self.assertEqual(rc_empty, 0, err_empty)
+
+    def test_detect_sunshine_captured_output_follows_pipewire_links(self) -> None:
+        mismatch_dump = [
+            {
+                "id": 73,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Output/Video",
+                        "node.name": "kwin_wayland",
+                        "media.name": "kwin-screencast-Virtual-1",
+                    },
+                },
+            },
+            {
+                "id": 162,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Input/Video",
+                        "node.name": "krfb-virtualmonitor",
+                    },
+                },
+            },
+            {
+                "id": 147,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Output/Video",
+                        "node.name": "kwin_wayland",
+                        "media.name": "kwin-screencast-org.kde.dolphin",
+                    },
+                },
+            },
+            {
+                "id": 198,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Output/Video",
+                        "node.name": "kwin_wayland",
+                        "media.name": "kwin-screencast-DP-1",
+                    },
+                },
+            },
+            {
+                "id": 166,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Input/Video",
+                        "node.name": "sunshine",
+                        "media.name": "Sunshine Video Capture",
+                    },
+                },
+            },
+            {
+                "id": 300,
+                "type": "PipeWire:Interface:Link",
+                "info": {
+                    "state": "active",
+                    "props": {"link.output.node": 73, "link.input.node": 162},
+                },
+            },
+            {
+                "id": 301,
+                "type": "PipeWire:Interface:Link",
+                "info": {
+                    "state": "active",
+                    "props": {"link.output.node": 198, "link.input.node": 166},
+                },
+            },
+        ]
+        ok_res = type("Res", (), {"returncode": 0, "stdout": json.dumps(mismatch_dump)})()
+        with (
+            patch("linux_sidecar.sunshine.shutil.which", return_value="/usr/bin/pw-dump"),
+            patch("linux_sidecar.sunshine.subprocess.run", return_value=ok_res),
+        ):
+            self.assertEqual(detect_sunshine_captured_output({"DP-1", "Virtual-1"}), "DP-1")
+
+        # Point Sunshine link at Virtual-1 (node 73 -> 166) and verify Virtual-1 is returned.
+        mismatch_dump[-1]["info"]["props"]["link.output.node"] = 73
+        ok_virtual = type("Res", (), {"returncode": 0, "stdout": json.dumps(mismatch_dump)})()
+        with (
+            patch("linux_sidecar.sunshine.shutil.which", return_value="/usr/bin/pw-dump"),
+            patch("linux_sidecar.sunshine.subprocess.run", return_value=ok_virtual),
+        ):
+            self.assertEqual(detect_sunshine_captured_output({"DP-1", "Virtual-1"}), "Virtual-1")
+
+        # Missing pw-dump or paused Sunshine node returns None.
+        with patch("linux_sidecar.sunshine.shutil.which", return_value=None):
+            self.assertIsNone(detect_sunshine_captured_output({"DP-1", "Virtual-1"}))
+        mismatch_dump[4]["info"]["state"] = "paused"
+        paused_res = type("Res", (), {"returncode": 0, "stdout": json.dumps(mismatch_dump)})()
+        with (
+            patch("linux_sidecar.sunshine.shutil.which", return_value="/usr/bin/pw-dump"),
+            patch("linux_sidecar.sunshine.subprocess.run", return_value=paused_res),
+        ):
+            self.assertIsNone(detect_sunshine_captured_output({"DP-1", "Virtual-1"}))
+
+    def test_status_warns_and_start_bounces_client_on_capture_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir, state_dir, _ = self._setup_fake_kde_host(root)
+            (state_dir / "virtual").touch()
+            cfg_path = root / "config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "display_backend": "kde-wayland",
+                    "client_mode": "command",
+                    "client_start_cmd": "true",
+                    "client_stop_cmd": "true",
+                    "client_status_cmd": "true",
+                }),
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "XDG_CURRENT_DESKTOP": "KDE",
+            }
+            events: list[str] = []
+
+            class FakeAdapter:
+                mode = "ssh-systemd"
+
+                def status(self) -> dict[str, object]:
+                    return {
+                        "mode": "ssh-systemd",
+                        "client_name": "client-a",
+                        "client_host": "192.0.2.10",
+                        "client_service": "moonlight.service",
+                        "online": True,
+                        "service_state": "active (streaming, 3 sockets)",
+                        "moonlight_streaming": True,
+                        "moonlight_sockets": "3",
+                        "exec_target": "",
+                        "sudo_ok": "yes",
+                        "display_state": "ON",
+                    }
+
+                def start(self) -> tuple[bool, str]:
+                    events.append("start")
+                    return True, "started"
+
+                def stop(self) -> tuple[bool, str]:
+                    events.append("stop")
+                    return True, "stopped"
+
+            with (
+                patch.dict(os.environ, env),
+                patch("linux_sidecar.controller.detect_sunshine_captured_output", return_value="DP-1"),
+                patch("linux_sidecar.controller.create_client_adapter", return_value=FakeAdapter()),
+                patch("linux_sidecar.controller.ensure_sunshine_running", return_value=(True, "ok")),
+            ):
+                ctrl = SidecarController(cfg_path)
+                st = ctrl.get_status()
+                self.assertEqual(st["captured_output"], "DP-1")
+                self.assertTrue(st["capture_mismatch"])
+                rendered = ctrl.format_status_text(st)
+                self.assertIn("MISMATCH: expected Virtual-1", rendered)
+                self.assertIn("Warning         : Sunshine is capturing 'DP-1'", rendered)
+
+                ok, _ = ctrl.start_screen(verbose=False)
+                self.assertTrue(ok)
+                self.assertEqual(events, ["stop", "start"])
 
 
 if __name__ == "__main__":
