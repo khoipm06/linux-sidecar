@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.2.1] - 2026-11-28
+
+### Added
+- PipeWire link-aware Sunshine capture detection (`detect_sunshine_captured_output()`) reporting the active `Sunshine Capture` output and mismatch warnings in `linux-sidecar status`, and automatically reconnecting managed clients in `linux-sidecar start` when Sunshine falls back to capturing a physical display.
+
+### Fixed
+- Restored contiguous physical display priorities (`1..N`) and cleared mirror replication (`mirror.none`) in `compute_layout()` and `KdeWaylandBackend.arrange()` so KDE display-mode switches cannot leave a virtual display as primary.
+- Automatically re-enabled connected physical displays in `KdeWaylandBackend.arrange()` if the virtual output exits while all physical outputs are disabled.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

@@ -3,8 +3,13 @@ import os
 import pathlib
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+
+from linux_sidecar import __version__
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 INSTALL_HOST = REPO_ROOT / "scripts" / "install-host.sh"
@@ -93,7 +98,7 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertIn("0.2.0", ver.stdout)
+            self.assertIn(__version__, ver.stdout)
 
     def test_install_client_staged_root_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

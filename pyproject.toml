@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "linux-sidecar"
-version = "0.2.0"
+version = "0.2.1"
 description = "Manage a virtual extended display on Linux hosts using Sunshine and Moonlight (KDE Plasma Wayland primary; experimental Hyprland, Sway, X11, and custom hooks)."
 readme = "README.md"
 license = { text = "MIT" }
