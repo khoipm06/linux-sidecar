@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import replace
 
 from linux_sidecar.backends.base import DisplayBackend
 from linux_sidecar.config import str_field
@@ -188,22 +189,45 @@ class KdeWaylandBackend(DisplayBackend):
     def arrange(self, disabled_names: list[str] | None = None) -> bool:
         try:
             outputs = self.list_outputs()
+            virtual_name = self.virtual_output_name()
+            disabled_req = set(disabled_names or [])
+            has_virtual = any(o.name == virtual_name for o in outputs)
+            physical_connected = [o for o in outputs if o.name != virtual_name and o.connected]
+            re_enable_names: list[str] = []
+            # Recover physical displays if the virtual screen exited while all physical outputs were off.
+            if (
+                not has_virtual
+                and physical_connected
+                and not disabled_req
+                and all(not o.enabled for o in physical_connected)
+            ):
+                re_enable_names = [o.name for o in physical_connected]
+                outputs = [
+                    replace(o, enabled=True) if o.name in re_enable_names else o for o in outputs
+                ]
+
             plan = compute_layout(
                 outputs=outputs,
-                virtual_name=self.virtual_output_name(),
+                virtual_name=virtual_name,
                 position=str_field(self.config, "position", "right"),
                 disabled_names=disabled_names,
                 fallback_resolution=str_field(self.config, "resolution", "1920x1080"),
             )
             args: list[str] = []
+            for name in re_enable_names:
+                args.append(f"output.{name}.enable")
             for name in plan.disable_outputs:
                 args.append(f"output.{name}.disable")
+            for name, priority in plan.physical_priorities.items():
+                args.append(f"output.{name}.mirror.none")
+                args.append(f"output.{name}.priority.{priority}")
             for name, (px, py) in plan.physical_positions.items():
                 args.append(f"output.{name}.position.{px},{py}")
             if plan.virtual_position is not None:
                 vx, vy = plan.virtual_position
-                args.append(f"output.{self.virtual_output_name()}.position.{vx},{vy}")
-                args.append(f"output.{self.virtual_output_name()}.priority.{plan.virtual_priority}")
+                args.append(f"output.{virtual_name}.mirror.none")
+                args.append(f"output.{virtual_name}.position.{vx},{vy}")
+                args.append(f"output.{virtual_name}.priority.{plan.virtual_priority}")
             if not args:
                 return True
             res = subprocess.run(

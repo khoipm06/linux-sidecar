@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from linux_sidecar.config import parse_resolution
 
@@ -28,6 +28,7 @@ class LayoutPlan:
     virtual_position: tuple[int, int] | None
     virtual_priority: int
     virtual_size: tuple[int, int]
+    physical_priorities: dict[str, int] = field(default_factory=dict)
 
 
 def logical_size(output: DisplayOutput) -> tuple[int, int]:
@@ -63,6 +64,7 @@ def compute_layout(
         vw, vh = 0, 0
 
     physical_positions: dict[str, tuple[int, int]] = {}
+    physical_priorities: dict[str, int] = {}
     if active_physical:
         min_x = min(o.x for o in active_physical)
         min_y = min(o.y for o in active_physical)
@@ -81,9 +83,17 @@ def compute_layout(
             if new_x != o.x or new_y != o.y:
                 physical_positions[o.name] = (new_x, new_y)
 
+        # Keep physical displays at contiguous priorities 1..N so virtual outputs cannot stay primary.
+        ordered_physical = sorted(
+            active_physical,
+            key=lambda o: (o.priority if o.priority > 0 else 999, o.x, o.y, o.name),
+        )
+        for idx, o in enumerate(ordered_physical, start=1):
+            physical_priorities[o.name] = idx
+
         max_right = max((o.x - min_x) + logical_size(o)[0] for o in active_physical)
         max_bottom = max((o.y - min_y) + logical_size(o)[1] for o in active_physical)
-        max_priority = max(max(o.priority, 1) for o in active_physical)
+        virtual_priority = len(active_physical) + 1
 
         if position in ("left", "above"):
             virtual_x, virtual_y = 0, 0
@@ -93,12 +103,13 @@ def compute_layout(
             virtual_x, virtual_y = max_right, 0
     else:
         virtual_x, virtual_y = 0, 0
-        max_priority = 0
+        virtual_priority = 1
 
     return LayoutPlan(
         disable_outputs=sorted(disabled_set),
         physical_positions=physical_positions,
         virtual_position=(virtual_x, virtual_y) if virtual_output is not None else None,
-        virtual_priority=max_priority + 1,
+        virtual_priority=virtual_priority,
         virtual_size=(vw, vh),
+        physical_priorities=physical_priorities,
     )

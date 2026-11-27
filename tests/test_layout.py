@@ -76,6 +76,16 @@ class LayoutMathTests(unittest.TestCase):
         self.assertEqual(plan.virtual_position, (0, 0))
         self.assertEqual(plan.virtual_priority, 1)
 
+    def test_reclaims_physical_priorities_when_virtual_was_promoted(self) -> None:
+        outputs = [
+            DisplayOutput(name="Virtual-1", x=2560, y=0, width=1920, height=1080, priority=1),
+            DisplayOutput(name="eDP-1", x=0, y=0, width=2560, height=1600, priority=2),
+            DisplayOutput(name="HDMI-A-1", x=2560, y=1080, width=1920, height=1080, priority=4),
+        ]
+        plan = compute_layout(outputs, "Virtual-1", position="right")
+        self.assertEqual(plan.physical_priorities, {"eDP-1": 1, "HDMI-A-1": 2})
+        self.assertEqual(plan.virtual_priority, 3)
+
 
 class ConfigValidationTests(unittest.TestCase):
     def test_null_config_fields_use_defaults(self) -> None:

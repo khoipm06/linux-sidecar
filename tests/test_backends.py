@@ -10,6 +10,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from linux_sidecar.backends import create_backend, detect_backend_name
 from linux_sidecar.config import DEFAULT_CONFIG
+from linux_sidecar.layout import DisplayOutput
 
 
 def write_exec(directory: pathlib.Path, name: str, body: str) -> pathlib.Path:
@@ -297,6 +298,49 @@ fi
             ok, msg = backend.destroy_virtual()
         self.assertFalse(ok)
         self.assertIn("still present", msg)
+
+    def test_kde_arrange_restores_physical_priority_and_clears_mirror(self) -> None:
+        cfg = DEFAULT_CONFIG.copy()
+        cfg["display_backend"] = "kde-wayland"
+        cfg["position"] = "right"
+        backend = create_backend(cfg)
+        outputs = [
+            DisplayOutput(name="Virtual-1", x=1920, y=0, width=1920, height=1080, priority=1),
+            DisplayOutput(name="DP-1", x=0, y=0, width=1920, height=1080, priority=2),
+        ]
+        fake_res = type("Res", (), {"returncode": 0})()
+        with (
+            patch.object(backend, "list_outputs", return_value=outputs),
+            patch("subprocess.run", return_value=fake_res) as run_mock,
+        ):
+            self.assertTrue(backend.arrange([]))
+        cmd = run_mock.call_args[0][0]
+        self.assertEqual(cmd[0], "kscreen-doctor")
+        self.assertIn("output.DP-1.mirror.none", cmd)
+        self.assertIn("output.DP-1.priority.1", cmd)
+        self.assertIn("output.Virtual-1.mirror.none", cmd)
+        self.assertIn("output.Virtual-1.priority.2", cmd)
+
+    def test_kde_arrange_recovers_disabled_physical_outputs_when_virtual_absent(self) -> None:
+        cfg = DEFAULT_CONFIG.copy()
+        cfg["display_backend"] = "kde-wayland"
+        backend = create_backend(cfg)
+        outputs = [
+            DisplayOutput(
+                name="DP-1", x=1920, y=0, width=1920, height=1080, connected=True, enabled=False, priority=2
+            ),
+        ]
+        fake_res = type("Res", (), {"returncode": 0})()
+        with (
+            patch.object(backend, "list_outputs", return_value=outputs),
+            patch("subprocess.run", return_value=fake_res) as run_mock,
+        ):
+            self.assertTrue(backend.arrange([]))
+        cmd = run_mock.call_args[0][0]
+        self.assertIn("output.DP-1.enable", cmd)
+        self.assertIn("output.DP-1.mirror.none", cmd)
+        self.assertIn("output.DP-1.priority.1", cmd)
+        self.assertIn("output.DP-1.position.0,0", cmd)
 
     def test_sway_backend_create_arrange_destroy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
