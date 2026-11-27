@@ -72,7 +72,7 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(ver.returncode, 0, ver.stderr)
-            self.assertIn("0.1.6", ver.stdout)
+            self.assertIn("0.1.7", ver.stdout)
 
     def test_install_client_staged_root_and_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -139,6 +139,38 @@ class InstallerTests(unittest.TestCase):
             self.assertNotEqual(sudo_fail.returncode, 0)
             sudoers_dst = pathlib.Path(tmp) / "stage2" / "etc" / "sudoers.d" / "linux-sidecar-moonlight"
             self.assertFalse(sudoers_dst.exists())
+
+    def test_install_client_auto_discovers_host_from_moonlight_conf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "stage"
+            fake_home = pathlib.Path(tmp) / "home" / "alice"
+            ml_dir = fake_home / ".config" / "Moonlight Game Streaming Project"
+            ml_dir.mkdir(parents=True)
+            (ml_dir / "Moonlight.conf").write_text("1\\hostname=my-host\n", encoding="utf-8")
+
+            fake_bin = pathlib.Path(tmp) / "fake_bin"
+            fake_bin.mkdir()
+            avahi = fake_bin / "avahi-browse"
+            avahi.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            avahi.chmod(avahi.stat().st_mode | stat.S_IXUSR)
+
+            res = subprocess.run(
+                [
+                    str(INSTALL_CLIENT),
+                    "--root", str(root),
+                    "--user", "alice",
+                    "--group", "alice",
+                    "--uid", "1001",
+                    "--home", str(fake_home),
+                    "--non-interactive",
+                ],
+                env={**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            unit = (root / "etc" / "systemd" / "system" / "moonlight.service").read_text(encoding="utf-8")
+            self.assertIn('stream my-host "Desktop"', unit)
 
 
 if __name__ == "__main__":

@@ -66,16 +66,35 @@ class SidecarTray:
 
         self.is_busy = False
         self.is_refreshing = False
+        self._poll_timer_id: int | None = None
+        self._poll_interval: int = self._parse_poll_interval(self.controller.config)
         self.build_menu()
         self.refresh_status(send_notification=False)
 
-        raw_interval = self.controller.config.get("poll_interval_sec", 30)
+        if self._poll_interval > 0:
+            self._poll_timer_id = self.GLib.timeout_add_seconds(self._poll_interval, self._on_timer)
+
+    @staticmethod
+    def _parse_poll_interval(cfg: dict[str, Any]) -> int:
+        raw_interval = cfg.get("poll_interval_sec", 30)
         try:
             interval = 30 if isinstance(raw_interval, bool) else int(raw_interval)
+            return max(0, interval)
         except (TypeError, ValueError):
-            interval = 30
-        if interval > 0:
-            self.GLib.timeout_add_seconds(interval, self._on_timer)
+            return 30
+
+    def _sync_poll_timer(self, cfg: dict[str, Any]) -> None:
+        new_interval = self._parse_poll_interval(cfg)
+        if new_interval == self._poll_interval:
+            return
+        if self._poll_timer_id is not None:
+            source_remove = getattr(self.GLib, "source_remove", None)
+            if source_remove is not None:
+                source_remove(self._poll_timer_id)
+            self._poll_timer_id = None
+        self._poll_interval = new_interval
+        if new_interval > 0:
+            self._poll_timer_id = self.GLib.timeout_add_seconds(new_interval, self._on_timer)
 
     def _ensure_single_instance(self) -> None:
         lock_dir = self.controller.config_path.parent
@@ -192,9 +211,13 @@ class SidecarTray:
             if err_msg is not None:
                 self.GLib.idle_add(self._apply_error, err_msg, send_notification)
             elif st is not None:
-                self.GLib.idle_add(self._apply_status, st, send_notification)
+                self.GLib.idle_add(self._sync_and_apply_status, st, send_notification)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _sync_and_apply_status(self, st: dict[str, Any], send_notification: bool) -> bool:
+        self._sync_poll_timer(self.controller.config)
+        return self._apply_status(st, send_notification)
 
     def _apply_error(self, err_msg: str, send_notification: bool) -> bool:
         if self.is_busy:
@@ -230,10 +253,13 @@ class SidecarTray:
         elif not st["client_host"]:
             self.item_client.set_label("Client: Not configured")
         elif st["client_online"]:
-            self.item_client.set_label(
+            label = (
                 f"{st['client_name']} ({st['client_host']}): "
                 f"{st['service_state']} | {st['display_state']}"
             )
+            if st.get("target_mismatch"):
+                label += f" [target mismatch: {st.get('exec_target')}]"
+            self.item_client.set_label(label)
         else:
             self.item_client.set_label(f"{st['client_name']} ({st['client_host']}): Offline")
 

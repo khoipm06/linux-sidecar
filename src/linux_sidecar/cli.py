@@ -14,6 +14,7 @@ import sys
 from typing import Any
 
 from linux_sidecar import __version__
+from linux_sidecar.backends import create_backend, detect_backend_name
 from linux_sidecar.config import (
     VALID_BACKENDS,
     VALID_CLIENT_MODES,
@@ -24,6 +25,12 @@ from linux_sidecar.config import (
     validate_config,
 )
 from linux_sidecar.controller import SidecarController
+from linux_sidecar.discover import (
+    configure_sunshine_conf,
+    discover_lan_clients,
+    discover_sunshine_hosts,
+    find_sunshine_config_dir,
+)
 from linux_sidecar.tray import SidecarTray
 
 
@@ -136,6 +143,121 @@ def handle_init(args: argparse.Namespace, config_path: pathlib.Path) -> int:
     return 0
 
 
+def handle_discover(args: argparse.Namespace) -> int:
+    sunshine_hosts = discover_sunshine_hosts()
+    clients = discover_lan_clients(
+        ssh_user=args.user or "",
+        port=args.port,
+        timeout=args.timeout,
+    )
+    if args.as_json:
+        print(
+            json.dumps(
+                {
+                    "sunshine_hosts": sunshine_hosts,
+                    "ssh_clients": [c.to_dict() for c in clients],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    print("=== Sunshine mDNS Hosts ===")
+    if sunshine_hosts:
+        for h in sunshine_hosts:
+            print(f"  - {h['name']} ({h['hostname']}) @ {h['address']}:{h['port']}")
+    else:
+        print("  (none advertised via mDNS)")
+
+    print("\n=== Reachable SSH Linux Clients ===")
+    if clients:
+        for idx, c in enumerate(clients, start=1):
+            flags = []
+            if c.has_moonlight:
+                flags.append("moonlight")
+            if c.has_moonlight_unit:
+                flags.append("moonlight.service")
+            if c.has_client_conf:
+                flags.append("client-conf")
+            if c.sudo_ok:
+                flags.append("sudo-nopasswd")
+            detail = ", ".join(flags) if flags else "ssh-only"
+            print(f"  [{idx}] {c.hostname} ({c.ssh_user}@{c.ip}) [{detail}]")
+    else:
+        print("  (no reachable SSH clients discovered on LAN)")
+    return 0
+
+
+def handle_setup(args: argparse.Namespace, config_path: pathlib.Path) -> int:
+    cfg = load_config(config_path)
+    detected = detect_backend_name()
+    if detected:
+        cfg["display_backend"] = detected
+    print(f"Detected display backend: {detected or 'auto'}")
+
+    print("Scanning LAN for SSH Linux clients...")
+    clients = discover_lan_clients(
+        ssh_user=args.user or "",
+        port=args.port,
+        timeout=1,
+    )
+
+    if args.auto:
+        ready_clients = [c for c in clients if c.has_moonlight_unit or c.has_moonlight]
+        if len(ready_clients) == 1:
+            chosen = ready_clients[0]
+            cfg["client_mode"] = "ssh-systemd"
+            cfg["client_host"] = chosen.ip
+            cfg["client_user"] = chosen.ssh_user
+            cfg["client_port"] = args.port
+            if chosen.hostname:
+                cfg["client_name"] = chosen.hostname
+            print(f"Auto-selected client: {chosen.hostname} ({chosen.ssh_user}@{chosen.ip})")
+        else:
+            cfg["client_mode"] = "manual"
+            print("Using 'manual' client mode (connect from any Moonlight device).")
+    elif sys.stdin.isatty():
+        print("Select client mode:")
+        print("  [0] manual (connect from any Moonlight device: iPad, Android, PC, etc.)")
+        for idx, c in enumerate(clients, start=1):
+            print(f"  [{idx}] {c.hostname} ({c.ssh_user}@{c.ip}) [ssh-systemd]")
+        try:
+            choice_raw = input("Choice [0]: ").strip() or "0"
+            idx = int(choice_raw)
+        except (ValueError, KeyboardInterrupt, EOFError):
+            idx = 0
+        if 1 <= idx <= len(clients):
+            chosen = clients[idx - 1]
+            cfg["client_mode"] = "ssh-systemd"
+            cfg["client_host"] = chosen.ip
+            cfg["client_user"] = chosen.ssh_user
+            cfg["client_port"] = args.port
+            if chosen.hostname:
+                cfg["client_name"] = chosen.hostname
+        else:
+            cfg["client_mode"] = "manual"
+
+    save_config(config_path, cfg)
+    print(f"Saved configuration to {config_path}")
+
+    if args.configure_sunshine:
+        backend = create_backend(cfg)
+        capture = backend.sunshine_capture_hint() if backend else "automatic"
+        sunshine_dir = find_sunshine_config_dir()
+        conf_file = sunshine_dir / "sunshine.conf"
+        fallback_cli = str(pathlib.Path.home() / ".local" / "bin" / "linux-sidecar")
+        cli_path = shutil.which("linux-sidecar") or fallback_cli
+        start_hook = (
+            f"{cli_path} hook start --width ${{SUNSHINE_CLIENT_WIDTH}} "
+            f"--height ${{SUNSHINE_CLIENT_HEIGHT}} --fps ${{SUNSHINE_CLIENT_FPS}}"
+        )
+        stop_hook = f"{cli_path} hook stop"
+        configure_sunshine_conf(conf_file, capture, start_hook, stop_hook)
+        print(f"Updated Sunshine config at {conf_file} (capture = {capture})")
+
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="linux-sidecar",
@@ -167,6 +289,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inspect environment, display backend, Sunshine, and client setup.",
     )
     p_doctor.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+
+    p_discover = sub.add_parser("discover", help="Scan LAN for Sunshine hosts and reachable SSH clients.")
+    p_discover.add_argument("--user", default=None, help="SSH username override for probing.")
+    p_discover.add_argument("--port", type=int, default=22, help="SSH port for probing.")
+    p_discover.add_argument("--timeout", type=int, default=1, help="SSH connect timeout per host in seconds.")
+    p_discover.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
+
+    p_setup = sub.add_parser("setup", help="Auto-detect display backend, scan clients, and save config.")
+    p_setup.add_argument("--auto", action="store_true", help="Run non-interactively using best matches.")
+    p_setup.add_argument(
+        "--configure-sunshine",
+        action="store_true",
+        help="Update sunshine.conf capture and global_prep_cmd automatically.",
+    )
+    p_setup.add_argument("--user", default=None, help="SSH username override for client discovery.")
+    p_setup.add_argument("--port", type=int, default=22, help="SSH port for client discovery.")
 
     p_config = sub.add_parser("config", help="Display or edit configuration.")
     p_config.add_argument("--edit", action="store_true", help="Open config file in $EDITOR or xdg-open.")
@@ -236,6 +374,12 @@ def main(argv: list[str] | None = None, default_command: str | None = None) -> i
 
     if args.command == "init":
         return handle_init(args, config_path)
+
+    if args.command == "discover":
+        return handle_discover(args)
+
+    if args.command == "setup":
+        return handle_setup(args, config_path)
 
     cfg = load_config(config_path)
     controller = SidecarController(config_path=config_path, config=cfg)

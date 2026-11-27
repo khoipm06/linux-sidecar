@@ -38,6 +38,29 @@ def detect_sunshine_service(cfg: dict[str, Any]) -> str | None:
     return None
 
 
+def is_sunshine_running(cfg: dict[str, Any]) -> bool:
+    unit = detect_sunshine_service(cfg)
+    if unit:
+        try:
+            res = subprocess.run(["systemctl", "--user", "is-active", "--quiet", unit], timeout=5)
+            if res.returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    if shutil.which("pgrep"):
+        try:
+            proc = subprocess.run(
+                ["pgrep", "-x", "sunshine"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return False
+
+
 def ensure_sunshine_running(cfg: dict[str, Any]) -> tuple[bool, str]:
     configured = str_field(cfg, "sunshine_service", "auto")
     if configured.lower() == "none":

@@ -83,13 +83,16 @@ cd linux-sidecar
 
 Ensure `~/.local/bin` is in your `$PATH`.
 
-### 2. Verify Host Prerequisites
+### 2. Verify Host Prerequisites & Auto-Setup
 
-Run the built-in diagnostic check:
+Run the built-in diagnostic check and automatic setup:
 
 ```bash
 linux-sidecar doctor
+linux-sidecar setup --auto --configure-sunshine
 ```
+
+`linux-sidecar setup` auto-detects your display backend, scans the LAN (`ip neigh` + mDNS `_ssh._tcp`) for SSH Linux clients (falling back to `manual` mode for tablets/PCs), and optionally configures `sunshine.conf` (native or Flatpak). You can also scan devices anytime with `linux-sidecar discover`.
 
 Install missing system tools for your desktop if reported:
 - **Sunshine:** Native package or Flatpak (configured to stream the virtual monitor).
@@ -128,14 +131,14 @@ On the **client** machine (requires `moonlight-qt`, `openssh`, `kbd`, `sudo`, an
 
 ```bash
 sudo ./scripts/install-client.sh \
-  --host-address 192.168.1.10 \
+  --host-address my-workstation \
   --user alice \
   --app-name Desktop \
   --screen-off-mode drm \
   --install-sudoers
 ```
 
-- Assign static IPs, DHCP reservations, or mDNS `.local` hostnames so `--host-address` remains valid after reboots.
+- Pass the **Sunshine host computer name** (which Moonlight resolves via mDNS even when DHCP IPs change) or a static IP; if `--host-address` is omitted, `install-client.sh` attempts to auto-discover it via `_nvstream._tcp` mDNS or `Moonlight.conf`.
 - Add `--enable-boot-screen-off` if you also want the client panel powered off on boot.
 - On live installs (`--root /`), `install-client.sh` runs `loginctl enable-linger <user>` so `/run/user/<uid>` (`XDG_RUNTIME_DIR`) and user audio services persist after SSH exits.
 - Pair once from the client (`moonlight pair 192.168.1.10`) and authorize key-based SSH from the host (`ssh-copy-id alice@192.168.1.50`).
@@ -152,10 +155,12 @@ sudo ./scripts/install-client.sh \
 linux-sidecar on                 # Ensure Sunshine is up, create virtual monitor, start client
 linux-sidecar off                # Stop client, remove virtual monitor, normalize layout
 linux-sidecar toggle             # Toggle extended display state
-linux-sidecar status             # Show host outputs and client state (--json supported)
-linux-sidecar doctor             # Check OS, compositor, tools, Sunshine, and tray bindings
+linux-sidecar status             # Show live host outputs, stream socket state, and client state
+linux-sidecar doctor             # Check OS, compositor, Sunshine config/pairing, sudoers, mDNS
+linux-sidecar discover           # Scan LAN for Sunshine hosts and reachable SSH clients
+linux-sidecar setup              # Auto-detect backend, scan clients, and configure Sunshine
 linux-sidecar config             # Print config path and current JSON (--edit to open)
-linux-sidecar init               # Run interactive setup wizard or update flags
+linux-sidecar init               # Run setup wizard or update specific config flags
 linux-sidecar tray               # Launch GTK3 system tray indicator (or linux-sidecar-tray)
 ```
 

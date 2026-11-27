@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file.
 
+## [0.1.7] - 2026-11-27
+
+### Added
+- `linux-sidecar discover [--json]` to scan the LAN for Sunshine mDNS hosts (`_nvstream._tcp`) and reachable SSH Linux clients (`ip neigh` + `_ssh._tcp`).
+- `linux-sidecar setup [--auto] [--configure-sunshine]` to auto-detect the display backend, discover LAN clients, save `config.json`, and configure `sunshine.conf` (native or Flatpak).
+- Automatic Sunshine host discovery via mDNS / `Moonlight.conf` in `scripts/install-client.sh` when `--host-address` is omitted.
+- Live virtual output geometry reporting in `status`, Moonlight socket/error inspection (`active (streaming)` vs `active (disconnected)`), host-target drift detection, and Sunshine/sudoers/mDNS checks in `doctor`.
+- Dynamic tray poll timer rescheduling when `poll_interval_sec` changes in `config.json`.
+
 ## [0.1.6] - 2026-11-27
 
 ### Changed

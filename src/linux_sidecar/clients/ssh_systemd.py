@@ -37,6 +37,10 @@ def parse_remote_status_output(stdout: str) -> dict[str, str]:
         "backlight_power": "unknown",
         "drm_status": "unknown",
         "drm_dpms": "unknown",
+        "exec_target": "",
+        "moonlight_sockets": "0",
+        "moonlight_error": "",
+        "sudo_ok": "unknown",
     }
     for line in stdout.splitlines():
         if "=" not in line:
@@ -66,6 +70,22 @@ def format_display_state(remote: dict[str, str]) -> str:
     if drm_dpms != "unknown":
         return f"DPMS {drm_dpms}"
     return "unknown"
+
+
+def format_service_state(remote: dict[str, str]) -> str:
+    svc = remote.get("service_state", "unknown")
+    if svc != "active":
+        return svc
+    try:
+        sockets = int(remote.get("moonlight_sockets", "0"))
+    except ValueError:
+        sockets = 0
+    err = remote.get("moonlight_error", "")
+    if sockets > 0:
+        return "active (streaming)"
+    if err:
+        return f"active (disconnected: {err})"
+    return "active"
 
 
 class SshSystemdClientAdapter(ClientAdapter):
@@ -118,6 +138,7 @@ class SshSystemdClientAdapter(ClientAdapter):
         client_name = str_field(self.config, "client_name") or client_host or "Unconfigured"
         service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
         backlight_pref = str_field(self.config, "client_backlight", "auto") or "auto"
+        use_sudo = bool(self.config.get("use_sudo", True))
 
         online = False
         remote_info = parse_remote_status_output("")
@@ -165,14 +186,41 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'fi'
             )
 
+            q_svc = shlex.quote(service)
+            sudo_check = (
+                f'if sudo -n systemctl is-active {q_svc} >/dev/null 2>&1 || '
+                f'sudo -n systemctl is-active {q_svc} 2>/dev/null | grep -qE "^(active|inactive|failed)$"; '
+                'then sudo_ok=yes; else sudo_ok=no; fi'
+                if use_sudo
+                else 'sudo_ok=na'
+            )
+            extra_snippet = (
+                f'exec_t=$(systemctl cat {q_svc} 2>/dev/null | '
+                'awk -F"stream " "/^ExecStart=/ && /stream / {split(\\$2, a, / /); print a[1]; exit}"); '
+                'socks=0; '
+                'if command -v ss >/dev/null 2>&1; then '
+                'socks=$(ss -tunp 2>/dev/null | grep -c "moonlight" || true); '
+                'fi; '
+                'ml_err=""; '
+                'if [ "$svc" = "active" ] && [ "$socks" = "0" ] && '
+                'command -v journalctl >/dev/null 2>&1; then '
+                f'ml_err=$(journalctl -u {q_svc} -n 10 --no-pager 2>/dev/null | '
+                'grep -iE "Failed to connect|Connection refused|timed out" | tail -n 1 | '
+                'sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
+                'fi; '
+                f'{sudo_check}'
+            )
+
             probe_script = (
-                f'svc=$(systemctl is-active {shlex.quote(service)} 2>/dev/null || true); '
+                f'svc=$(systemctl is-active {q_svc} 2>/dev/null || true); '
                 '[ -z "$svc" ] && svc=unknown; '
                 f'{bl_snippet}; '
                 f'{drm_snippet}; '
+                f'{extra_snippet}; '
                 'printf "service_state=%s\\nbacklight_device=%s\\nbacklight_power=%s\\n'
-                'drm_status=%s\\ndrm_dpms=%s\\n" '
-                '"$svc" "$bl_dev" "$bl_pow" "$drm_st" "$drm_dpms"'
+                'drm_status=%s\\ndrm_dpms=%s\\nexec_target=%s\\nmoonlight_sockets=%s\\n'
+                'moonlight_error=%s\\nsudo_ok=%s\\n" '
+                '"$svc" "$bl_dev" "$bl_pow" "$drm_st" "$drm_dpms" "$exec_t" "$socks" "$ml_err" "$sudo_ok"'
             )
             remote_probe = f"sh -c {shlex.quote(probe_script)}"
             timeout = min(int(self.config.get("ssh_timeout_sec", 3)), 5)
@@ -192,10 +240,15 @@ class SshSystemdClientAdapter(ClientAdapter):
             "client_user": client_user,
             "client_service": service,
             "online": online,
-            "service_state": remote_info["service_state"],
+            "service_state": format_service_state(remote_info),
+            "raw_service_state": remote_info["service_state"],
             "backlight_device": remote_info["backlight_device"],
             "backlight_power": remote_info["backlight_power"],
             "drm_status": remote_info["drm_status"],
             "drm_dpms": remote_info["drm_dpms"],
+            "exec_target": remote_info["exec_target"],
+            "moonlight_sockets": remote_info["moonlight_sockets"],
+            "moonlight_error": remote_info["moonlight_error"],
+            "sudo_ok": remote_info["sudo_ok"],
             "display_state": format_display_state(remote_info),
         }

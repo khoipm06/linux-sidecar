@@ -125,23 +125,9 @@ if [[ "$RESTORE_GETTY" != "true" && "$RESTORE_GETTY" != "false" ]]; then
     exit 1
 fi
 
-if [[ -z "$HOST_ADDRESS" && "$NON_INTERACTIVE" == false && -t 0 ]]; then
-    read -r -p "Sunshine host IP or hostname: " HOST_ADDRESS
-fi
-
-if [[ -z "$HOST_ADDRESS" ]]; then
-    echo "Error: --host-address is required." >&2
-    exit 1
-fi
-
 TTY_NAME="${TTY_NAME#/dev/}"
 validate_safe_token "--tty" "$TTY_NAME" '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
 validate_safe_token "--service-name" "$SERVICE_NAME" '^[A-Za-z0-9_][A-Za-z0-9@._-]*\.service$'
-validate_safe_token "--host-address" "$HOST_ADDRESS" '^[][A-Za-z0-9._:-]+$'
-if [[ "$HOST_ADDRESS" == -* ]]; then
-    echo "Error: Invalid --host-address '$HOST_ADDRESS'." >&2
-    exit 1
-fi
 validate_safe_token "--user" "$CLIENT_USER" '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
 validate_safe_token "--drm-connector" "$DRM_CONNECTOR" '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
 validate_safe_token "--backlight-device" "$BACKLIGHT_DEVICE" '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
@@ -168,6 +154,32 @@ if [[ -z "$CLIENT_HOME" ]]; then
 fi
 if [[ "$CLIENT_HOME" == *$'\n'* ]]; then
     echo "Error: Invalid --home path." >&2
+    exit 1
+fi
+
+if [[ -z "$HOST_ADDRESS" ]] && command -v avahi-browse >/dev/null 2>&1; then
+    HOST_ADDRESS="$(avahi-browse -r -t -p _nvstream._tcp 2>/dev/null | awk -F';' '$1 == "=" && $4 != "" { print $4; exit }' || true)"
+fi
+
+if [[ -z "$HOST_ADDRESS" ]]; then
+    ML_CONF="${CLIENT_HOME}/.config/Moonlight Game Streaming Project/Moonlight.conf"
+    if [[ -r "$ML_CONF" ]]; then
+        HOST_ADDRESS="$(awk -F'=' '/^[0-9]+\\hostname=/ { print $2; exit }' "$ML_CONF" 2>/dev/null | tr -d '\r' || true)"
+    fi
+fi
+
+if [[ -z "$HOST_ADDRESS" && "$NON_INTERACTIVE" == false && -t 0 ]]; then
+    read -r -p "Sunshine host name or IP address: " HOST_ADDRESS
+fi
+
+if [[ -z "$HOST_ADDRESS" ]]; then
+    echo "Error: --host-address is required (or could not be auto-discovered via mDNS/Moonlight.conf)." >&2
+    exit 1
+fi
+
+validate_safe_token "--host-address" "$HOST_ADDRESS" '^[][A-Za-z0-9._:-]+$'
+if [[ "$HOST_ADDRESS" == -* ]]; then
+    echo "Error: Invalid --host-address '$HOST_ADDRESS'." >&2
     exit 1
 fi
 

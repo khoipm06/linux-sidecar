@@ -18,7 +18,19 @@ from linux_sidecar.config import (
     str_field,
     validate_config,
 )
-from linux_sidecar.sunshine import detect_sunshine_service, ensure_sunshine_running
+from linux_sidecar.discover import (
+    find_sunshine_config_dir,
+    host_target_matches_local,
+    local_ipv4_addresses,
+    read_sunshine_conf,
+    read_sunshine_paired_devices,
+)
+from linux_sidecar.layout import logical_size
+from linux_sidecar.sunshine import (
+    detect_sunshine_service,
+    ensure_sunshine_running,
+    is_sunshine_running,
+)
 
 
 class SidecarController:
@@ -217,9 +229,15 @@ class SidecarController:
         virtual_active = bool(backend and backend.is_available() and backend.is_active())
 
         physical_displays: list[dict[str, Any]] = []
+        actual_resolution = str_field(self.config, "resolution", "1920x1080")
+        actual_pos: tuple[int, int] | None = None
         if backend and backend.is_available():
             for o in backend.list_outputs():
                 if o.name == virtual_output:
+                    lw, lh = logical_size(o)
+                    if lw > 0 and lh > 0:
+                        actual_resolution = f"{lw}x{lh}"
+                    actual_pos = (o.x, o.y)
                     continue
                 physical_displays.append({
                     "name": o.name,
@@ -231,13 +249,19 @@ class SidecarController:
         adapter = create_client_adapter(self.config)
         client_info = adapter.status()
 
+        exec_target = str(client_info.get("exec_target", "")).strip()
+        target_mismatch = False
+        if exec_target and client_info.get("online"):
+            target_mismatch = not host_target_matches_local(exec_target)
+
         return {
             "host_name": host_name,
             "display_backend": backend_name,
             "sunshine_capture": backend.sunshine_capture_hint() if backend else "automatic",
             "virtual_output": virtual_output,
             "virtual_active": virtual_active,
-            "resolution": str_field(self.config, "resolution", "1920x1080"),
+            "resolution": actual_resolution,
+            "actual_pos": list(actual_pos) if actual_pos is not None else None,
             "refresh_rate": int(self.config.get("refresh_rate", 60)),
             "position": str_field(self.config, "position", "right"),
             "physical_displays": physical_displays,
@@ -247,6 +271,9 @@ class SidecarController:
             "client_service": client_info.get("client_service", ""),
             "client_online": bool(client_info.get("online", False)),
             "service_state": client_info.get("service_state", "unknown"),
+            "exec_target": exec_target,
+            "target_mismatch": target_mismatch,
+            "sudo_ok": client_info.get("sudo_ok", "unknown"),
             "display_state": client_info.get("display_state", "unknown"),
         }
 
@@ -255,9 +282,11 @@ class SidecarController:
             f"=== Host: {status['host_name']} ({status['display_backend']}) ===",
         ]
         if status["virtual_active"]:
+            pos = status.get("actual_pos")
+            pos_str = f", pos={pos[0]},{pos[1]}" if pos else ""
             lines.append(
                 f"Virtual Monitor : ACTIVE ({status['virtual_output']} @ "
-                f"{status['resolution']}@{status['refresh_rate']}Hz, {status['position']})"
+                f"{status['resolution']}@{status['refresh_rate']}Hz, {status['position']}{pos_str})"
             )
         else:
             lines.append("Virtual Monitor : INACTIVE")
@@ -282,11 +311,16 @@ class SidecarController:
             host_label = status["client_host"] or "unconfigured"
             lines.append(f"=== Client: {status['client_name']} ({host_label}) ===")
             if not status["client_host"]:
-                lines.append("Status          : NOT CONFIGURED (run 'linux-sidecar init')")
+                lines.append("Status          : NOT CONFIGURED (run 'linux-sidecar setup')")
             elif status["client_online"]:
                 lines.append("SSH Connection  : ONLINE")
                 lines.append(f"Service         : {status['client_service']} ({status['service_state']})")
                 lines.append(f"Client Display  : {status['display_state']}")
+                if status.get("target_mismatch"):
+                    lines.append(
+                        f"Warning         : Client unit targets '{status['exec_target']}', "
+                        f"which does not match this host ({status['host_name']})."
+                    )
             else:
                 lines.append("SSH Connection  : OFFLINE (unreachable)")
         return "\n".join(lines)
@@ -299,6 +333,25 @@ class SidecarController:
 
         sunshine_unit = detect_sunshine_service(self.config)
         sunshine_bin = shutil.which("sunshine")
+        sunshine_active = is_sunshine_running(self.config)
+
+        sunshine_dir = find_sunshine_config_dir()
+        sunshine_conf_path = sunshine_dir / "sunshine.conf"
+        sunshine_conf = read_sunshine_conf(sunshine_conf_path)
+        paired_devices = read_sunshine_paired_devices(sunshine_dir)
+
+        avahi_active = False
+        if shutil.which("systemctl"):
+            try:
+                avahi_active = (
+                    subprocess.run(
+                        ["systemctl", "is-active", "--quiet", "avahi-daemon.service"],
+                        timeout=3,
+                    ).returncode
+                    == 0
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
 
         tray_binding = "none"
         try:
@@ -320,9 +373,14 @@ class SidecarController:
         has_client_target = client_mode != "ssh-systemd" or bool(str_field(self.config, "client_host"))
         client_status = adapter.status() if has_client_target else {}
 
+        exec_target = str(client_status.get("exec_target", "")).strip()
+        target_valid = host_target_matches_local(exec_target) if exec_target else None
+
         return {
             "os": platform.platform(),
             "python": platform.python_version(),
+            "hostname": effective_host_name(self.config),
+            "local_ips": local_ipv4_addresses(),
             "session_type": os.environ.get("XDG_SESSION_TYPE", "unset"),
             "desktop": os.environ.get("XDG_CURRENT_DESKTOP", "unset"),
             "detected_backend": detected,
@@ -332,6 +390,12 @@ class SidecarController:
             "recommended_sunshine_capture": backend.sunshine_capture_hint() if backend else "automatic",
             "sunshine_unit": sunshine_unit,
             "sunshine_binary": sunshine_bin,
+            "sunshine_active": sunshine_active,
+            "sunshine_conf_path": str(sunshine_conf_path),
+            "sunshine_conf_capture": sunshine_conf.get("capture", "unset"),
+            "sunshine_prep_configured": "global_prep_cmd" in sunshine_conf,
+            "sunshine_paired_devices": [d["name"] for d in paired_devices if d.get("name")],
+            "avahi_active": avahi_active,
             "tray_binding": tray_binding,
             "notify_send": bool(shutil.which("notify-send")),
             "config_path": str(self.config_path),
@@ -339,12 +403,22 @@ class SidecarController:
             "config_errors": cfg_errors,
             "client_mode": client_mode,
             "client_status": client_status,
+            "client_exec_target": exec_target,
+            "client_target_valid": target_valid,
         }
 
     def format_doctor_text(self, report: dict[str, Any]) -> str:
+        sunshine_desc = report["sunshine_unit"] or (
+            f"none (binary: {report['sunshine_binary'] or 'not in PATH'})"
+        )
+        cfg_state = "valid" if report["config_valid"] else "invalid"
+        ips = ", ".join(report["local_ips"]) if report["local_ips"] else "none"
+        paired = ", ".join(report["sunshine_paired_devices"]) if report["sunshine_paired_devices"] else "none"
+
         lines = [
             "=== linux-sidecar doctor ===",
             f"System            : {report['os']} (Python {report['python']})",
+            f"Host / IPs        : {report['hostname']} ({ips})",
             f"Session / Desktop : {report['session_type']} / {report['desktop']}",
             f"Detected Backend  : {report['detected_backend'] or 'none'}",
             f"Selected Backend  : {report['active_backend'] or 'unavailable'} "
@@ -352,13 +426,14 @@ class SidecarController:
         ]
         if report["missing_backend_tools"]:
             lines.append(f"Missing Tools     : {', '.join(report['missing_backend_tools'])}")
-        sunshine_desc = report["sunshine_unit"] or (
-            f"none (binary: {report['sunshine_binary'] or 'not in PATH'})"
-        )
-        cfg_state = "valid" if report["config_valid"] else "invalid"
         lines.extend([
-            f"Sunshine Capture  : capture = {report['recommended_sunshine_capture']}",
-            f"Sunshine Service  : {sunshine_desc}",
+            f"Sunshine Service  : {sunshine_desc} ({'running' if report['sunshine_active'] else 'stopped'})",
+            f"Sunshine Config   : {report['sunshine_conf_path']} "
+            f"(capture={report['sunshine_conf_capture']}, "
+            f"recommended={report['recommended_sunshine_capture']}, "
+            f"prep_cmd={'yes' if report['sunshine_prep_configured'] else 'no'})",
+            f"Paired Clients    : {paired}",
+            f"Avahi / mDNS      : {'active' if report['avahi_active'] else 'inactive'}",
             f"Tray Indicator    : {report['tray_binding']}",
             f"Desktop Notify    : {'notify-send found' if report['notify_send'] else 'not found'}",
             f"Config File       : {report['config_path']} ({cfg_state})",
@@ -367,5 +442,17 @@ class SidecarController:
             lines.append(f"  Config Error    : {err}")
         lines.append(f"Client Mode       : {report['client_mode']}")
         if report["client_status"]:
-            lines.append(f"Client Reachable  : {report['client_status'].get('online')}")
+            st = report["client_status"]
+            lines.append(f"Client Reachable  : {st.get('online')}")
+            if st.get("online") and report["client_mode"] == "ssh-systemd":
+                lines.append(f"Client Sudoers    : {st.get('sudo_ok', 'unknown')}")
+                target = report.get("client_exec_target") or "unset"
+                valid = report.get("client_target_valid")
+                if valid:
+                    valid_str = "matches host"
+                elif valid is False:
+                    valid_str = "MISMATCH with host"
+                else:
+                    valid_str = "unknown"
+                lines.append(f"Client Host Target: {target} ({valid_str})")
         return "\n".join(lines)
