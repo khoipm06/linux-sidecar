@@ -163,6 +163,7 @@ sudo ./scripts/install-client.sh \
 linux-sidecar on                 # Ensure Sunshine is up, create virtual monitor, start client
 linux-sidecar off                # Stop client, remove virtual monitor, normalize layout
 linux-sidecar toggle             # Toggle extended display state
+linux-sidecar panel status       # Inspect or control client DRM/backlight independently (on|off|toggle|status)
 linux-sidecar status             # Show live host outputs, stream socket state, and client state
 linux-sidecar doctor             # Check OS, compositor, Sunshine config/pairing, sudoers, mDNS
 linux-sidecar discover           # Scan LAN for Sunshine hosts and reachable SSH clients

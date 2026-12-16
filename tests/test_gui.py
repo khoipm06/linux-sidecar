@@ -2,6 +2,7 @@ import json
 import pathlib
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -34,12 +35,18 @@ class _FakeBuffer:
 class _FakeWidget:
     def __init__(self, **_kwargs: object) -> None:
         self.label = str(_kwargs.get("label", ""))
-        self.text = ""
+        self.text = self.label
         self.sensitive = True
+        self.visible = True
+        self.no_show_all = False
+        self.expanded = False
+        self.tooltip: str | None = None
         self.min_content_height = 0
         self.style_context = _FakeStyleContext()
         self.children: list[object] = []
         self.callbacks: dict[str, object] = {}
+        self.packing: dict[object, tuple[bool, bool, int, object]] = {}
+        self.center_widget: object = None
 
     def set_default_size(self, *_args: int) -> None:
         pass
@@ -60,11 +67,26 @@ class _FakeWidget:
     def get_children(self) -> list[object]:
         return list(self.children)
 
-    def pack_start(self, *_args: object) -> None:
-        pass
+    def pack_start(self, child: object, expand: bool = False, fill: bool = False, padding: int = 0) -> None:
+        self.children.append(child)
+        self.packing[child] = (expand, fill, padding, 0)
 
-    def pack_end(self, *_args: object) -> None:
-        pass
+    def pack_end(self, child: object, expand: bool = False, fill: bool = False, padding: int = 0) -> None:
+        self.children.append(child)
+        self.packing[child] = (expand, fill, padding, 1)
+
+    def set_child_packing(
+        self,
+        child: object,
+        expand: bool,
+        fill: bool,
+        padding: int,
+        pack_type: object,
+    ) -> None:
+        self.packing[child] = (expand, fill, padding, pack_type)
+
+    def set_center_widget(self, w: object) -> None:
+        self.center_widget = w
 
     def attach(self, *_args: object) -> None:
         pass
@@ -91,6 +113,12 @@ class _FakeWidget:
         self.label = label
 
     def set_halign(self, *_args: object) -> None:
+        pass
+
+    def set_valign(self, *_args: object) -> None:
+        pass
+
+    def set_xalign(self, *_args: float) -> None:
         pass
 
     def set_line_wrap(self, *_args: bool) -> None:
@@ -126,8 +154,29 @@ class _FakeWidget:
     def set_hexpand(self, *_args: bool) -> None:
         pass
 
+    def set_vexpand(self, *_args: bool) -> None:
+        pass
+
     def set_sensitive(self, val: bool) -> None:
         self.sensitive = val
+
+    def set_visible(self, val: bool) -> None:
+        self.visible = val
+
+    def get_visible(self) -> bool:
+        return self.visible
+
+    def set_no_show_all(self, val: bool) -> None:
+        self.no_show_all = val
+
+    def set_expanded(self, val: bool) -> None:
+        self.expanded = val
+
+    def get_expanded(self) -> bool:
+        return self.expanded
+
+    def set_tooltip_text(self, text: str | None) -> None:
+        self.tooltip = text
 
     def set_placeholder_text(self, *_args: str) -> None:
         pass
@@ -142,7 +191,51 @@ class _FakeWidget:
         pass
 
     def hide(self) -> None:
+        self.visible = False
+
+
+class _FakeStack(_FakeWidget):
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.pages: dict[str, object] = {}
+        self.visible_child_name: str | None = None
+
+    def set_transition_type(self, *_args: object) -> None:
         pass
+
+    def set_transition_duration(self, *_args: int) -> None:
+        pass
+
+    def set_vhomogeneous(self, *_args: bool) -> None:
+        pass
+
+    def add_titled(self, child: object, name: str, _title: str) -> None:
+        self.pages[name] = child
+        if self.visible_child_name is None:
+            self.visible_child_name = name
+
+    def add_named(self, child: object, name: str) -> None:
+        self.pages[name] = child
+        if self.visible_child_name is None:
+            self.visible_child_name = name
+
+    def set_visible_child_name(self, name: str) -> None:
+        self.visible_child_name = name
+        cb = self.callbacks.get("notify::visible-child-name")
+        if callable(cb):
+            cb(self, None)
+
+    def get_visible_child_name(self) -> str | None:
+        return self.visible_child_name
+
+
+class _FakeStackSwitcher(_FakeWidget):
+    def __init__(self, **kwargs: object) -> None:
+        super().__init__(**kwargs)
+        self.stack: object = None
+
+    def set_stack(self, stack: object) -> None:
+        self.stack = stack
 
 
 class _FakeCombo(_FakeWidget):
@@ -228,17 +321,31 @@ class _FakeGtk:
     class Align:
         START = 0
         END = 1
+        CENTER = 2
+        FILL = 3
 
     class PolicyType:
         AUTOMATIC = 0
+        NEVER = 1
 
     class SelectionMode:
         SINGLE = 0
+
+    class StackTransitionType:
+        CROSSFADE = 1
+
+    class PackType:
+        START = 0
+        END = 1
 
     Window = _FakeWidget
     Box = _FakeWidget
     Label = _FakeWidget
     Button = _FakeWidget
+    Stack = _FakeStack
+    StackSwitcher = _FakeStackSwitcher
+    Expander = _FakeWidget
+    Separator = _FakeWidget
     Notebook = _FakeWidget
     Frame = _FakeWidget
     Grid = _FakeWidget
@@ -263,6 +370,77 @@ class _FakeGLib:
         return 0
 
 
+def _sample_doctor(cfg_path: pathlib.Path, **overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "os": "Linux-test",
+        "python": "3.12.0",
+        "hostname": "host",
+        "local_ips": ["192.0.2.10"],
+        "session_type": "wayland",
+        "desktop": "KDE",
+        "detected_backend": "kde-wayland",
+        "active_backend": "kde-wayland",
+        "backend_available": True,
+        "missing_backend_tools": [],
+        "recommended_sunshine_capture": "kwin",
+        "sunshine_unit": "sunshine.service",
+        "sunshine_binary": "/usr/bin/sunshine",
+        "sunshine_active": True,
+        "sunshine_conf_path": str(cfg_path.parent / "sunshine.conf"),
+        "sunshine_conf_capture": "kwin",
+        "sunshine_prep_configured": True,
+        "sunshine_input_state": "enabled",
+        "disable_client_input": False,
+        "sunshine_paired_devices": [],
+        "avahi_active": True,
+        "tray_binding": "AppIndicator3",
+        "notify_send": True,
+        "config_path": str(cfg_path),
+        "config_valid": True,
+        "config_errors": [],
+        "client_mode": "manual",
+        "client_status": {},
+        "client_exec_target": "",
+        "client_target_valid": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def _sample_status(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "host_name": "host",
+        "display_backend": "kde-wayland",
+        "sunshine_capture": "kwin",
+        "virtual_output": "Virtual-1",
+        "virtual_active": True,
+        "captured_output": "Virtual-1",
+        "capture_mismatch": False,
+        "resolution": "1920x1080",
+        "actual_pos": [1920, 0],
+        "refresh_rate": 60,
+        "physical_displays": [{"name": "DP-1", "enabled": True}],
+        "client_mode": "ssh-systemd",
+        "client_name": "Client",
+        "client_host": "192.0.2.50",
+        "client_online": True,
+        "moonlight_streaming": True,
+        "service_state": "active (streaming, 3 sockets)",
+        "display_state": "ON (bl0, DRM enabled)",
+        "drm_connector": "card1-eDP-1",
+        "drm_status": "connected",
+        "drm_enabled": "enabled",
+        "drm_dpms": "On",
+        "backlight_device": "acpi_video0",
+        "backlight_power": "0",
+        "panel_is_off": False,
+        "target_mismatch": False,
+        "exec_target": "host",
+    }
+    base.update(overrides)
+    return base
+
+
 class GuiTests(unittest.TestCase):
     def test_gui_form_save_and_client_selection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -271,58 +449,9 @@ class GuiTests(unittest.TestCase):
             ctrl = SidecarController(config_path=cfg_path)
             saved_calls: list[int] = []
 
-            fake_doctor = {
-                "os": "Linux-test",
-                "python": "3.12.0",
-                "hostname": "host",
-                "local_ips": ["192.0.2.10"],
-                "session_type": "wayland",
-                "desktop": "KDE",
-                "detected_backend": "kde-wayland",
-                "active_backend": "kde-wayland",
-                "backend_available": True,
-                "missing_backend_tools": [],
-                "recommended_sunshine_capture": "kwin",
-                "sunshine_unit": "sunshine.service",
-                "sunshine_binary": "/usr/bin/sunshine",
-                "sunshine_active": True,
-                "sunshine_conf_path": str(pathlib.Path(tmp) / "sunshine.conf"),
-                "sunshine_conf_capture": "kwin",
-                "sunshine_prep_configured": True,
-                "sunshine_input_state": "enabled",
-                "disable_client_input": False,
-                "sunshine_paired_devices": [],
-                "avahi_active": True,
-                "tray_binding": "AppIndicator3",
-                "notify_send": True,
-                "config_path": str(cfg_path),
-                "config_valid": True,
-                "config_errors": [],
-                "client_mode": "manual",
-                "client_status": {},
-                "client_exec_target": "",
-                "client_target_valid": None,
-            }
             with (
-                patch.object(ctrl, "get_status", return_value={
-                    "host_name": "host",
-                    "display_backend": "kde-wayland",
-                    "sunshine_capture": "kwin",
-                    "virtual_output": "Virtual-1",
-                    "virtual_active": True,
-                    "resolution": "1920x1080",
-                    "actual_pos": [1920, 0],
-                    "refresh_rate": 60,
-                    "physical_displays": [{"name": "DP-1", "enabled": True}],
-                    "client_mode": "ssh-systemd",
-                    "client_name": "Client",
-                    "client_host": "192.0.2.50",
-                    "client_online": True,
-                    "moonlight_streaming": True,
-                    "service_state": "active (streaming, 3 sockets)",
-                    "display_state": "ON (bl0, DRM enabled)",
-                }),
-                patch.object(ctrl, "run_doctor", return_value=fake_doctor),
+                patch.object(ctrl, "get_status", return_value=_sample_status()),
+                patch.object(ctrl, "run_doctor", return_value=_sample_doctor(cfg_path)),
             ):
                 win = SidecarWindow(
                     ctrl,
@@ -330,12 +459,26 @@ class GuiTests(unittest.TestCase):
                     standalone=False,
                     gtk_modules=(_FakeGtk, _FakeGLib),
                 )
-                import threading
                 for _ in range(50):
                     if "Streaming Live" in win.lbl_banner.text:
                         break
                     threading.Event().wait(0.01)
                 self.assertIn("Streaming Live", win.lbl_banner.text)
+                self.assertEqual(win.lbl_stream_badge.text, "Streaming Live")
+                self.assertFalse(win.btn_save.get_visible())
+
+                # Switching stack pages shows Save & Apply only on settings pages.
+                win.stack.set_visible_child_name("display")
+                self.assertTrue(win.btn_save.get_visible())
+                win.stack.set_visible_child_name("client")
+                self.assertTrue(win.btn_save.get_visible())
+                win.stack.set_visible_child_name("overview")
+                self.assertFalse(win.btn_save.get_visible())
+
+                # Diagnostics card stays collapsed by default with compact scrolled report.
+                self.assertFalse(win.exp_doctor.get_expanded())
+                self.assertLessEqual(win.doctor_scrolled.min_content_height, 220)
+                self.assertFalse(win.scan_scrolled.get_visible())
 
                 client = DiscoveredClient(
                     ip="192.0.2.50",
@@ -347,23 +490,32 @@ class GuiTests(unittest.TestCase):
                     sudo_ok=True,
                 )
                 win._apply_scan_results([client])
+                self.assertTrue(win.scan_scrolled.get_visible())
                 win._on_client_row_selected(win.lst_clients, _FakeListBoxRow(0))
                 self.assertEqual(win.ent_client_host.get_text(), "192.0.2.50")
                 self.assertEqual(win.ent_client_user.get_text(), "alice")
+                self.assertEqual(win.client_mode_stack.get_visible_child_name(), "ssh-systemd")
 
                 win._on_save_clicked(None)
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["client_mode"], "ssh-systemd")
                 self.assertEqual(saved["client_host"], "192.0.2.50")
                 self.assertEqual(len(saved_calls), 1)
-                self.assertGreaterEqual(win.doctor_scrolled.min_content_height, 300)
 
-                # Wait for automatic initial doctor check to populate doctor TextView.
+                # Wait for doctor check (initial or post-save) to complete and populate pills.
                 for _ in range(100):
-                    if "=== linux-sidecar doctor ===" in win.txt_doctor.get_buffer().text:
+                    if (
+                        not win._doctor_running
+                        and "=== linux-sidecar doctor ===" in win.txt_doctor.get_buffer().text
+                    ):
                         break
                     threading.Event().wait(0.01)
+                self.assertFalse(win._doctor_running)
                 self.assertIn("=== linux-sidecar doctor ===", win.txt_doctor.get_buffer().text)
+                self.assertEqual(win.lbl_diag_summary.text, "Ready")
+                for key in ("backend", "sunshine", "config", "client", "mdns"):
+                    pill, _dot, _lbl = win.diag_pills[key]
+                    self.assertIn("state-ok", pill.get_style_context().classes)
 
                 # Toggle display-only client input blocking and verify async Sunshine sync is triggered.
                 with patch.object(
@@ -399,9 +551,84 @@ class GuiTests(unittest.TestCase):
                 self.assertIn("error", win.lbl_feedback.get_style_context().classes)
                 self.assertIn("<bad>&", win.lbl_feedback.get_text())
 
-    def test_gui_save_does_not_block_on_slow_doctor(self) -> None:
-        import threading
+    def test_gui_client_panel_drm_controls_and_states(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = pathlib.Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps({"client_mode": "ssh-systemd", "client_host": "192.0.2.50"}),
+                encoding="utf-8",
+            )
+            ctrl = SidecarController(config_path=cfg_path)
+            with (
+                patch.object(ctrl, "get_status", return_value=_sample_status()),
+                patch.object(
+                    ctrl,
+                    "run_doctor",
+                    return_value=_sample_doctor(cfg_path, sunshine_active=False, avahi_active=False),
+                ),
+            ):
+                win = SidecarWindow(ctrl, standalone=False, gtk_modules=(_FakeGtk, _FakeGLib))
+                for _ in range(50):
+                    if win.lbl_drm_connector_val.text == "card1-eDP-1":
+                        break
+                    threading.Event().wait(0.01)
 
+                self.assertEqual(win.lbl_panel_badge.text, "Panel On")
+                self.assertIn("state-ok", win.panel_pill.get_style_context().classes)
+                self.assertEqual(win.lbl_drm_connector_val.text, "card1-eDP-1")
+                self.assertIn("connected, enabled", win.lbl_drm_state_val.text)
+                self.assertIn("acpi_video0 (power 0)", win.lbl_backlight_val.text)
+                # Panel On stays enabled even when reported ON (allows manual unblank recovery).
+                self.assertTrue(win.btn_panel_on.sensitive)
+                self.assertTrue(win.btn_panel_off.sensitive)
+                self.assertTrue(win.btn_panel_toggle.sensitive)
+
+                # Doctor pills reflect Sunshine stopped (error) and mDNS inactive (muted).
+                for _ in range(50):
+                    if not win._doctor_running:
+                        break
+                    threading.Event().wait(0.01)
+                self.assertFalse(win._doctor_running)
+                self.assertEqual(win.lbl_diag_summary.text, "1 issue")
+                self.assertIn("state-error", win.diag_pills["sunshine"][0].get_style_context().classes)
+                self.assertEqual(
+                    win.diag_pills["mdns"][0].get_style_context().classes & {"state-ok", "state-error"},
+                    set(),
+                )
+
+                # Trigger independent DRM panel actions without calling toggle_screen.
+                with (
+                    patch.object(
+                        ctrl,
+                        "control_client_panel",
+                        return_value=(True, "state=off"),
+                    ) as mock_panel,
+                    patch.object(ctrl, "toggle_screen") as mock_toggle,
+                ):
+                    win.btn_panel_off.callbacks["clicked"](win.btn_panel_off)
+                    for _ in range(50):
+                        if not win._panel_busy:
+                            break
+                        threading.Event().wait(0.01)
+                    mock_panel.assert_called_once_with("off", verbose=False)
+                    mock_toggle.assert_not_called()
+                    self.assertIn("state=off", win.lbl_feedback.get_text())
+
+                # Offline client disables all panel buttons cleanly with a tooltip.
+                win._apply_status(_sample_status(client_online=False))
+                self.assertEqual(win.lbl_panel_badge.text, "Offline")
+                self.assertIn("state-error", win.panel_pill.get_style_context().classes)
+                self.assertFalse(win.btn_panel_on.sensitive)
+                self.assertFalse(win.btn_panel_off.sensitive)
+                self.assertFalse(win.btn_panel_toggle.sensitive)
+                self.assertIn("offline", (win.btn_panel_on.tooltip or "").lower())
+
+                # Manual mode shows Not Remote and keeps panel buttons disabled.
+                win._apply_status(_sample_status(client_mode="manual", client_host=""))
+                self.assertEqual(win.lbl_panel_badge.text, "Not Remote")
+                self.assertFalse(win.btn_panel_toggle.sensitive)
+
+    def test_gui_save_does_not_block_on_slow_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = pathlib.Path(tmp) / "config.json"
             cfg_path.write_text(json.dumps({"poll_interval_sec": 0}), encoding="utf-8")
@@ -412,30 +639,34 @@ class GuiTests(unittest.TestCase):
             def slow_doctor() -> dict[str, object]:
                 doctor_entered.set()
                 release_doctor.wait(timeout=3.0)
-                return {
-                    "os": "Linux", "python": "3.12", "hostname": "h", "local_ips": [],
-                    "session_type": "wayland", "desktop": "KDE", "detected_backend": "kde-wayland",
-                    "active_backend": "kde-wayland", "backend_available": True,
-                    "missing_backend_tools": [], "recommended_sunshine_capture": "kwin",
-                    "sunshine_unit": None, "sunshine_binary": None, "sunshine_active": False,
-                    "sunshine_conf_path": "", "sunshine_conf_capture": "unset",
-                    "sunshine_prep_configured": False, "sunshine_input_state": "enabled",
-                    "disable_client_input": False, "sunshine_paired_devices": [],
-                    "avahi_active": False, "tray_binding": "none", "notify_send": False,
-                    "config_path": str(cfg_path), "config_valid": True, "config_errors": [],
-                    "client_mode": "manual", "client_status": {}, "client_exec_target": "",
-                    "client_target_valid": None,
-                }
+                return _sample_doctor(
+                    cfg_path,
+                    sunshine_unit=None,
+                    sunshine_binary=None,
+                    sunshine_active=False,
+                    sunshine_conf_capture="unset",
+                    sunshine_prep_configured=False,
+                    avahi_active=False,
+                    tray_binding="none",
+                    notify_send=False,
+                )
 
             with (
-                patch.object(ctrl, "get_status", return_value={
-                    "host_name": "h", "display_backend": "kde-wayland", "sunshine_capture": "kwin",
-                    "virtual_output": "Virtual-1", "virtual_active": False,
-                    "resolution": "1920x1080", "actual_pos": None, "refresh_rate": 60,
-                    "physical_displays": [], "client_mode": "manual", "client_name": "Remote",
-                    "client_host": "", "client_online": True, "moonlight_streaming": False,
-                    "service_state": "manual", "display_state": "Connect",
-                }),
+                patch.object(
+                    ctrl,
+                    "get_status",
+                    return_value=_sample_status(
+                        virtual_active=False,
+                        actual_pos=None,
+                        physical_displays=[],
+                        client_mode="manual",
+                        client_name="Remote",
+                        client_host="",
+                        moonlight_streaming=False,
+                        service_state="manual",
+                        display_state="Connect",
+                    ),
+                ),
                 patch.object(ctrl, "run_doctor", side_effect=slow_doctor),
                 patch.object(ctrl, "apply_sunshine_input_policy", return_value=(True, "ok")),
             ):
