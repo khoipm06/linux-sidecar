@@ -9,10 +9,10 @@ Contributions are welcome, especially new display backends, compositor layout fi
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
 # Syntax & lint checks
-python3 -m py_compile $(find src tests -name '*.py')
-bash -n scripts/*.sh client/screen-on client/screen-off host/sunshine/*.sh
-ruff check src tests
-shellcheck scripts/*.sh client/screen-on client/screen-off host/sunshine/*.sh
+python3 -m py_compile $(find src tests -name '*.py') client/sidecar-screen
+bash -n scripts/*.sh host/sunshine/*.sh
+ruff check src tests client/sidecar-screen
+shellcheck scripts/*.sh host/sunshine/*.sh
 ```
 
 ## Adding a Display Backend

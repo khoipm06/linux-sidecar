@@ -57,7 +57,7 @@ flowchart LR
 
     subgraph Client ["Client Device"]
         ANY["Manual Mode\nMoonlight on iPad / Android / PC"]
-        KIOSK["Headless Kiosk Mode (Optional)\nMoonlight EGLFS + screen-on/off"]
+        KIOSK["Headless Kiosk Mode (Optional)\nMoonlight EGLFS + sidecar-screen"]
     end
 
     SUN -- "Low-latency LAN / VPN stream" --> ANY
@@ -129,10 +129,10 @@ global_prep_cmd = [{"do": "~/.config/sunshine/start-virtual.sh", "undo": "~/.con
 2. Open **Moonlight** on your tablet, phone, handheld, or secondary PC, pair with the host once, and launch **Desktop**.
 3. Run `linux-sidecar off` when finished.
 
-#### Path B: Dedicated Headless Linux Kiosk (`ssh-systemd` mode — optional)
-Use this to turn a spare Linux laptop or mini-PC into a zero-DE, push-button wireless monitor that blanks its screen when disconnected.
+#### Path B: Dedicated headless Linux kiosk (`ssh-systemd` mode, optional)
+Turn a spare Linux laptop or mini-PC into a display-only wireless monitor without a desktop environment.
 
-On the **client** machine (requires `moonlight-qt`, `openssh`, `kbd`, `sudo`, and hardware video decode drivers):
+On the client machine (requires `moonlight-qt`, `python3`, `openssh`, `kbd`, `sudo`, and hardware video decode drivers):
 
 ```bash
 sudo ./scripts/install-client.sh \
@@ -144,9 +144,10 @@ sudo ./scripts/install-client.sh \
   --install-sudoers
 ```
 
-- Pass the **Sunshine host computer name** (which Moonlight resolves via mDNS even when DHCP IPs change) or a static IP; if `--host-address` is omitted, `install-client.sh` attempts to auto-discover it via `_nvstream._tcp` mDNS or `Moonlight.conf`.
-- Pass `--disable-input` to omit the `input` supplementary group, set `QT_QPA_EGLFS_DISABLE_INPUT=1`, and isolate `/dev/input` (`InaccessiblePaths=-/dev/input`) on the client service when using it strictly as a passive monitor.
-- Add `--enable-boot-screen-off` if you also want the client panel powered off on boot.
+- Pass the Sunshine host computer name (resolved via mDNS even if DHCP IPs change) or a static IP. If `--host-address` is omitted, `install-client.sh` tries to discover it from `_nvstream._tcp` mDNS or `Moonlight.conf`.
+- Pass `--disable-input` to drop the `input` group, set `QT_QPA_EGLFS_DISABLE_INPUT=1`, and isolate `/dev/input` (`InaccessiblePaths=-/dev/input`) on `moonlight.service` for display-only use.
+- The installer places `/usr/local/bin/sidecar-screen` and enables `sidecar-screen.service` by default so you can toggle local panel power anytime with `Ctrl+Alt+Enter` (configurable via `--screen-toggle-key COMBO`, or disabled via `--no-screen-toggle`).
+- Add `--enable-boot-screen-off` to power off the panel once on boot through `sidecar-screen.service` (`BOOT_SCREEN_OFF="true"`).
 - On live installs (`--root /`), `install-client.sh` runs `loginctl enable-linger <user>` so `/run/user/<uid>` (`XDG_RUNTIME_DIR`) and user audio services persist after SSH exits.
 - Pair once from the client (`moonlight pair 192.168.1.10`) and authorize key-based SSH from the host (`ssh-copy-id alice@192.168.1.50`).
 - Configure the host to control it:
@@ -211,15 +212,29 @@ Stored at `$XDG_CONFIG_HOME/linux-sidecar/config.json` (override with `--config 
 
 ---
 
-## Headless Client Display Blanking & Keypress Wake Behavior
+## Headless client display power and local hotkey toggle
 
-On a Linux client running `getty@tty1` over the kernel framebuffer console (`fbcon`), two separate mechanisms govern whether the screen stays off or wakes on a keypress:
+Local panel power is managed by a single command (`/usr/local/bin/sidecar-screen`) and a single unit (`sidecar-screen.service`), kept independent from `moonlight.service` and the host stream. Pressing the local shortcut toggles DRM, framebuffer blanking, and backlight power without inspecting, starting, or stopping `moonlight.service`.
 
-1. **Kernel VT console blanking (`consoleblank`):** Linux blanks idle virtual consoles after `/sys/module/kernel/parameters/consoleblank` seconds (often `600` or `900` seconds). Pressing any key triggers `unblank_screen()`, restoring DPMS On and resetting backlight power (`bl_power=0`).
-2. **DRM connector force-off vs. backlight-only off (`SCREEN_OFF_MODE` in `/etc/linux-sidecar-client.conf`):**
-   - **`drm` (default):** Writes `off` to `/sys/class/drm/<connector>/status` (`DRM_FORCE_OFF`) and `4` to `bl_power`. Keypresses do not wake the panel; `screen-on` writes `detect` back to `status` when a stream starts.
-   - **`backlight`:** Writes `4` to `bl_power` only, keeping local emergency TTY access on keypress. Set a shorter kernel parameter such as `consoleblank=60` in your bootloader if you want faster automatic idle blanking.
-   - **`none`:** Skips sysfs power manipulation (recommended for external monitors or TVs that sleep on signal loss).
+CLI commands on the client:
+
+```bash
+sidecar-screen on      # Restore DRM connector, unblank framebuffer if CRTC stayed disabled, restore backlight
+sidecar-screen off     # Save current brightness, power off panel per SCREEN_OFF_MODE
+sidecar-screen toggle  # Switch panel state between off and on
+sidecar-screen status  # Print connector, DRM enabled, and backlight power state
+sidecar-screen watch   # Run the evdev shortcut listener (and one-shot boot screen-off if configured)
+```
+
+Two kernel mechanisms control whether the console stays dark or wakes on a keypress:
+
+1. Kernel VT console blanking (`consoleblank`): Linux blanks idle virtual consoles after `/sys/module/kernel/parameters/consoleblank` seconds (often `600` or `900`). Pressing any key runs `unblank_screen()`, restoring DPMS and setting `bl_power=0`.
+2. Panel power mode (`SCREEN_OFF_MODE` in `/etc/linux-sidecar-client.conf`):
+   - `drm` (default): writes `off` to `/sys/class/drm/<connector>/status` and `4` to `bl_power`. Ordinary keypresses leave the panel off. `sidecar-screen on` writes `detect`, cycles `/sys/class/graphics/fb*/blank` (`4` then `0`) when the connector stays disabled, and sets `bl_power=0`.
+   - `backlight`: writes `4` to `bl_power` only, keeping local TTY wake on any keypress. Set a shorter `consoleblank=60` kernel parameter in your bootloader if you want faster idle blanking.
+   - `none`: leaves DRM and backlight sysfs files untouched (for external monitors or TVs that sleep on signal loss).
+
+When `SCREEN_TOGGLE_ENABLED="true"` (default), `sidecar-screen.service` watches `/dev/input` keyboard devices and toggles panel power on `SCREEN_TOGGLE_KEY` (default `ctrl+alt+enter`, accepting left or right modifiers with a 2.0 second debounce). If `BOOT_SCREEN_OFF="true"`, the service powers off the panel once per boot (tracked in `/run/linux-sidecar/boot_screen_off_done`) so later service restarts do not blank an active screen.
 
 ---
 
