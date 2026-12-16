@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Local display power controller for Linux Sidecar clients."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+DEFAULT_CONF_PATH = "/etc/linux-sidecar-client.conf"
+INTERNAL_DRM_PATTERNS = ("card*-eDP-*", "card*-LVDS-*", "card*-DSI-*")
+PERCENT_RE = re.compile(r"^([0-9]+)%$")
+
+
+@dataclass
+class ClientConfig:
+    sysfs_root: pathlib.Path = pathlib.Path("/sys")
+    state_dir: pathlib.Path = pathlib.Path("/run/linux-sidecar")
+    drm_connector: str = "auto"
+    backlight_device: str = "auto"
+    screen_off_mode: str = "drm"
+    restore_brightness: str = "auto"
+    wait_for_connect: bool = True
+    tty_device: str = "/dev/tty1"
+    restore_getty: bool = True
+    boot_screen_off: bool = False
+    screen_toggle_enabled: bool = True
+    screen_toggle_key: str = "ctrl+alt+enter"
+    screen_toggle_debounce: float = 2.0
+    input_dir: pathlib.Path = pathlib.Path("/dev/input")
+    fb_blank_delay: float = 0.05
+
+
+def parse_conf_file(path: pathlib.Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return values
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        val = raw_val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        elif " #" in val:
+            val = val.split(" #", 1)[0].strip()
+        values[key] = val
+    return values
+
+
+def _parse_bool(raw: str, default: bool) -> bool:
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def _parse_float(raw: str, default: float, minimum: float = 0.0) -> float:
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return default
+    if val != val or val < minimum:
+        return default
+    return val
+
+
+def load_client_config(conf_path: pathlib.Path | None = None) -> ClientConfig:
+    resolved_conf = conf_path or pathlib.Path(
+        os.environ.get("LINUX_SIDECAR_CLIENT_CONF", DEFAULT_CONF_PATH)
+    )
+    file_vals = parse_conf_file(resolved_conf)
+
+    def get_val(key: str, default: str) -> str:
+        env_val = os.environ.get(key)
+        if env_val is not None:
+            return env_val
+        file_val = file_vals.get(key)
+        if file_val is not None:
+            return file_val
+        return default
+
+    mode = get_val("SCREEN_OFF_MODE", "drm").strip().lower()
+    if mode not in ("drm", "backlight", "none"):
+        mode = "drm"
+
+    return ClientConfig(
+        sysfs_root=pathlib.Path(get_val("SYSFS_ROOT", "/sys") or "/sys"),
+        state_dir=pathlib.Path(get_val("STATE_DIR", "/run/linux-sidecar") or "/run/linux-sidecar"),
+        drm_connector=get_val("DRM_CONNECTOR", "auto").strip() or "auto",
+        backlight_device=get_val("BACKLIGHT_DEVICE", "auto").strip() or "auto",
+        screen_off_mode=mode,
+        restore_brightness=get_val("RESTORE_BRIGHTNESS", "auto").strip() or "auto",
+        wait_for_connect=_parse_bool(get_val("WAIT_FOR_CONNECT", "true"), True),
+        tty_device=get_val("TTY_DEVICE", "/dev/tty1").strip() or "/dev/tty1",
+        restore_getty=_parse_bool(get_val("RESTORE_GETTY", "true"), True),
+        boot_screen_off=_parse_bool(get_val("BOOT_SCREEN_OFF", "false"), False),
+        screen_toggle_enabled=_parse_bool(get_val("SCREEN_TOGGLE_ENABLED", "true"), True),
+        screen_toggle_key=get_val("SCREEN_TOGGLE_KEY", "ctrl+alt+enter").strip() or "ctrl+alt+enter",
+        screen_toggle_debounce=_parse_float(get_val("SCREEN_TOGGLE_DEBOUNCE", "2.0"), 2.0, minimum=0.0),
+        input_dir=pathlib.Path(get_val("INPUT_DIR", "/dev/input") or "/dev/input"),
+        fb_blank_delay=_parse_float(get_val("FB_BLANK_DELAY", "0.05"), 0.05, minimum=0.0),
+    )
+
+
+def _read_text(path: pathlib.Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _write_text(path: pathlib.Path, content: str) -> bool:
+    try:
+        path.write_text(content, encoding="utf-8")
+        return True
+    except OSError as exc:
+        print(f"Warning: failed to write '{content.strip()}' to {path}: {exc}", file=sys.stderr)
+        return False
+
+
+def _saved_drm_connector(cfg: ClientConfig) -> pathlib.Path | None:
+    saved_file = cfg.state_dir / "drm_connector"
+    saved = _read_text(saved_file)
+    if not saved or "/" in saved or saved in (".", ".."):
+        return None
+    cand = cfg.sysfs_root / "class" / "drm" / saved
+    if (cand / "status").is_file():
+        return cand
+    return None
+
+
+def find_drm_connector(cfg: ClientConfig, prefer_saved: bool = False) -> pathlib.Path | None:
+    drm_root = cfg.sysfs_root / "class" / "drm"
+    if cfg.drm_connector and cfg.drm_connector != "auto":
+        if "/" in cfg.drm_connector or cfg.drm_connector in (".", ".."):
+            return None
+        explicit = drm_root / cfg.drm_connector
+        return explicit if (explicit / "status").is_file() else None
+
+    if prefer_saved:
+        saved = _saved_drm_connector(cfg)
+        if saved is not None:
+            return saved
+
+    if not drm_root.is_dir():
+        return None
+
+    for pattern in INTERNAL_DRM_PATTERNS:
+        for cand in sorted(drm_root.glob(pattern)):
+            if (cand / "status").is_file():
+                return cand
+
+    all_connectors = [c for c in sorted(drm_root.glob("card*-*")) if (c / "status").is_file()]
+    for cand in all_connectors:
+        if _read_text(cand / "status") == "connected":
+            return cand
+
+    if not prefer_saved:
+        saved = _saved_drm_connector(cfg)
+        if saved is not None:
+            return saved
+
+    return all_connectors[0] if all_connectors else None
+
+
+def find_backlight(cfg: ClientConfig) -> pathlib.Path | None:
+    bl_root = cfg.sysfs_root / "class" / "backlight"
+    if cfg.backlight_device and cfg.backlight_device != "auto":
+        if "/" in cfg.backlight_device or cfg.backlight_device in (".", ".."):
+            return None
+        explicit = bl_root / cfg.backlight_device
+        return explicit if explicit.is_dir() else None
+
+    if not bl_root.is_dir():
+        return None
+
+    for cand in sorted(bl_root.iterdir()):
+        if cand.is_dir() and ((cand / "bl_power").is_file() or (cand / "brightness").is_file()):
+            return cand
+    return None
+
+
+def find_fb_blank(cfg: ClientConfig) -> pathlib.Path | None:
+    gfx_root = cfg.sysfs_root / "class" / "graphics"
+    fb0_blank = gfx_root / "fb0" / "blank"
+    if fb0_blank.is_file():
+        return fb0_blank
+    if not gfx_root.is_dir():
+        return None
+    for cand in sorted(gfx_root.glob("fb*/blank")):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def clamp_brightness(val: int, max_val: int) -> int:
+    if val < 1:
+        val = 1
+    if max_val > 0 and val > max_val:
+        val = max_val
+    return val
+
+
+def _parse_uint_decimal(raw: str) -> int | None:
+    stripped = raw.strip()
+    if not stripped or not stripped.isdigit():
+        return None
+    return int(stripped, 10)
+
+
+def is_screen_off(cfg: ClientConfig) -> bool:
+    drm_dir = find_drm_connector(cfg, prefer_saved=True)
+    if drm_dir is not None:
+        status_path = drm_dir / "status"
+        if status_path.is_file() and _read_text(status_path) != "connected":
+            return True
+        enabled_path = drm_dir / "enabled"
+        if enabled_path.is_file() and _read_text(enabled_path) != "enabled":
+            return True
+
+    bl_dir = find_backlight(cfg)
+    if bl_dir is not None:
+        bl_power_path = bl_dir / "bl_power"
+        if bl_power_path.is_file() and _read_text(bl_power_path) != "0":
+            return True
+
+    return False
+
+
+def cycle_fb_blank(cfg: ClientConfig) -> bool:
+    fb_blank = find_fb_blank(cfg)
+    if fb_blank is None:
+        return False
+    ok_off = _write_text(fb_blank, "4\n")
+    if cfg.fb_blank_delay > 0:
+        time.sleep(cfg.fb_blank_delay)
+    ok_on = _write_text(fb_blank, "0\n")
+    return ok_off and ok_on
+
+
+@contextlib.contextmanager
+def _screen_lock(state_dir: pathlib.Path) -> Iterator[None]:
+    fd: int | None = None
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = state_dir / "screen.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(fd)
+
+
+def _restore_backlight_unlocked(cfg: ClientConfig, bl_dir: pathlib.Path) -> None:
+    bl_power = bl_dir / "bl_power"
+    if bl_power.is_file():
+        _write_text(bl_power, "0\n")
+
+    brightness_path = bl_dir / "brightness"
+    if not brightness_path.is_file():
+        return
+
+    max_b = _parse_uint_decimal(_read_text(bl_dir / "max_brightness")) or 0
+    target_b: int | None = None
+
+    if cfg.restore_brightness == "auto":
+        saved = _parse_uint_decimal(_read_text(cfg.state_dir / "brightness"))
+        if saved is not None and saved > 0:
+            target_b = clamp_brightness(saved, max_b)
+        elif max_b > 0:
+            cur_b = _parse_uint_decimal(_read_text(brightness_path))
+            if cur_b is None or cur_b == 0:
+                target_b = clamp_brightness(max_b * 75 // 100, max_b)
+    else:
+        pct_match = PERCENT_RE.match(cfg.restore_brightness)
+        if pct_match and max_b > 0:
+            pct = int(pct_match.group(1), 10)
+            target_b = clamp_brightness(max_b * pct // 100, max_b)
+        else:
+            raw_val = _parse_uint_decimal(cfg.restore_brightness)
+            if raw_val is not None:
+                target_b = clamp_brightness(raw_val, max_b)
+
+    if target_b is not None:
+        _write_text(brightness_path, f"{target_b}\n")
+
+
+def _screen_on_unlocked(cfg: ClientConfig) -> int:
+    if cfg.screen_off_mode == "none":
+        return 0
+
+    drm_dir = find_drm_connector(cfg, prefer_saved=True)
+    saved_connector_file = cfg.state_dir / "drm_connector"
+    if drm_dir is not None:
+        status_path = drm_dir / "status"
+        cur_status = _read_text(status_path)
+        if cur_status != "connected" or saved_connector_file.exists():
+            if _write_text(status_path, "detect\n"):
+                if cfg.wait_for_connect:
+                    for _ in range(20):
+                        if _read_text(status_path) == "connected":
+                            break
+                        time.sleep(0.1)
+                try:
+                    saved_connector_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        enabled_path = drm_dir / "enabled"
+        if enabled_path.is_file() and _read_text(enabled_path) != "enabled":
+            cycle_fb_blank(cfg)
+
+    bl_dir = find_backlight(cfg)
+    if bl_dir is not None:
+        _restore_backlight_unlocked(cfg, bl_dir)
+    return 0
+
+
+def _screen_off_unlocked(cfg: ClientConfig, restore_tty: bool = False) -> int:
+    bl_dir = find_backlight(cfg) if cfg.screen_off_mode != "none" else None
+    if bl_dir is not None:
+        cur_b = _parse_uint_decimal(_read_text(bl_dir / "brightness"))
+        if cur_b is not None and cur_b > 0:
+            try:
+                cfg.state_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.state_dir / "brightness").write_text(f"{cur_b}\n", encoding="utf-8")
+            except OSError:
+                pass
+
+    if restore_tty:
+        try:
+            st = os.stat(cfg.tty_device)
+            is_char = stat.S_ISCHR(st.st_mode)
+        except OSError:
+            is_char = False
+        if is_char and shutil.which("kbd_mode"):
+            try:
+                subprocess.run(
+                    ["kbd_mode", "-u", "-C", cfg.tty_device],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if cfg.restore_getty and shutil.which("systemctl"):
+            tty_name = pathlib.PurePosixPath(cfg.tty_device).name
+            if tty_name:
+                try:
+                    # --no-block avoids a deadlock with moonlight.service Conflicts=getty@ in ExecStopPost.
+                    subprocess.run(
+                        ["systemctl", "start", "--no-block", f"getty@{tty_name}.service"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+
+    if cfg.screen_off_mode == "none":
+        return 0
+
+    if cfg.screen_off_mode == "drm":
+        drm_dir = find_drm_connector(cfg, prefer_saved=False)
+        if drm_dir is not None:
+            try:
+                cfg.state_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.state_dir / "drm_connector").write_text(f"{drm_dir.name}\n", encoding="utf-8")
+            except OSError:
+                pass
+            _write_text(drm_dir / "status", "off\n")
+
+    if bl_dir is not None and (bl_dir / "bl_power").is_file():
+        _write_text(bl_dir / "bl_power", "4\n")
+    return 0
+
+
+def screen_on(cfg: ClientConfig) -> int:
+    with _screen_lock(cfg.state_dir):
+        return _screen_on_unlocked(cfg)
+
+
+def screen_off(cfg: ClientConfig, restore_tty: bool = False) -> int:
+    with _screen_lock(cfg.state_dir):
+        return _screen_off_unlocked(cfg, restore_tty=restore_tty)
+
+
+def toggle_screen(cfg: ClientConfig) -> str:
+    with _screen_lock(cfg.state_dir):
+        if cfg.screen_off_mode == "none":
+            return "noop"
+        if is_screen_off(cfg):
+            _screen_on_unlocked(cfg)
+            if is_screen_off(cfg):
+                cycle_fb_blank(cfg)
+                bl_dir = find_backlight(cfg)
+                if bl_dir is not None and (bl_dir / "bl_power").is_file():
+                    _write_text(bl_dir / "bl_power", "0\n")
+            return "on"
+        _screen_off_unlocked(cfg, restore_tty=False)
+        return "off"
+
+
+def format_status(cfg: ClientConfig) -> str:
+    drm_dir = find_drm_connector(cfg, prefer_saved=True)
+    bl_dir = find_backlight(cfg)
+    state = "off" if is_screen_off(cfg) else "on"
+    connector = drm_dir.name if drm_dir is not None else "none"
+    drm_status = _read_text(drm_dir / "status") if drm_dir is not None else "unknown"
+    drm_enabled = _read_text(drm_dir / "enabled") if drm_dir is not None else "unknown"
+    bl_name = bl_dir.name if bl_dir is not None else "none"
+    bl_power = _read_text(bl_dir / "bl_power") if bl_dir is not None else "unknown"
+    return (
+        f"state={state}\n"
+        f"connector={connector}\n"
+        f"drm_status={drm_status or 'unknown'}\n"
+        f"drm_enabled={drm_enabled or 'unknown'}\n"
+        f"backlight={bl_name}\n"
+        f"bl_power={bl_power or 'unknown'}"
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sidecar-screen",
+        description="Local display power controller for Linux Sidecar clients.",
+    )
+    parser.add_argument("--config", type=pathlib.Path, default=None, help="Override client config path.")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("on", help="Power on the local display panel.")
+    off_p = sub.add_parser("off", help="Power off the local display panel.")
+    off_p.add_argument(
+        "--restore-tty",
+        action="store_true",
+        help="Restore TTY keyboard mode and start getty@<tty> (used by moonlight.service ExecStopPost).",
+    )
+    sub.add_parser("toggle", help="Toggle the local display panel between off and on.")
+    sub.add_parser("status", help="Print local display power state.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = load_client_config(args.config)
+    if args.command == "on":
+        return screen_on(cfg)
+    if args.command == "off":
+        return screen_off(cfg, restore_tty=args.restore_tty)
+    if args.command == "toggle":
+        toggle_screen(cfg)
+        return 0
+    if args.command == "status":
+        print(format_status(cfg))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
