@@ -21,14 +21,19 @@ class InstallerTests(unittest.TestCase):
         scripts = [
             INSTALL_HOST,
             INSTALL_CLIENT,
-            REPO_ROOT / "client" / "screen-on",
-            REPO_ROOT / "client" / "screen-off",
             REPO_ROOT / "host" / "sunshine" / "start-virtual.sh",
             REPO_ROOT / "host" / "sunshine" / "stop-virtual.sh",
         ]
         for script in scripts:
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"{script}: {res.stderr}")
+
+        py_check = subprocess.run(
+            [sys.executable, "-m", "py_compile", str(REPO_ROOT / "client" / "sidecar-screen")],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(py_check.returncode, 0, py_check.stderr)
 
     def test_install_host_installs_package_launchers_and_runs_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -122,15 +127,28 @@ class InstallerTests(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((root / "usr" / "local" / "bin" / "sidecar-screen").is_file())
+            self.assertFalse((root / "usr" / "local" / "bin" / "screen-on").exists())
+            self.assertFalse((root / "usr" / "local" / "bin" / "screen-off").exists())
             conf = (root / "etc" / "linux-sidecar-client.conf").read_text(encoding="utf-8")
             self.assertIn('SCREEN_OFF_MODE="none"', conf)
             self.assertIn('TTY_DEVICE="/dev/tty2"', conf)
+            self.assertIn('BOOT_SCREEN_OFF="true"', conf)
+            self.assertIn('SCREEN_TOGGLE_ENABLED="true"', conf)
+            self.assertIn('SCREEN_TOGGLE_KEY="ctrl+alt+enter"', conf)
             unit = (root / "etc" / "systemd" / "system" / "moonlight.service").read_text(encoding="utf-8")
             self.assertIn("Conflicts=getty@tty2.service", unit)
+            self.assertIn("ExecStartPre=+/usr/local/bin/sidecar-screen on", unit)
+            self.assertIn("ExecStopPost=+/usr/local/bin/sidecar-screen off --restore-tty", unit)
             self.assertIn("SupplementaryGroups=video render input", unit)
             self.assertNotIn("InaccessiblePaths=/dev/input", unit)
+            screen_unit = (
+                root / "etc" / "systemd" / "system" / "sidecar-screen.service"
+            ).read_text(encoding="utf-8")
+            self.assertIn("ExecStart=/usr/local/bin/sidecar-screen watch", screen_unit)
+            self.assertFalse((root / "etc" / "systemd" / "system" / "headless-screen-off.service").exists())
 
-            # Verify --disable-input isolates /dev/input and disables Qt EGLFS input.
+            # Verify --disable-input isolates /dev/input and --no-screen-toggle skips sidecar-screen.service.
             root_no_input = pathlib.Path(tmp) / "stage_no_input"
             res_ni = subprocess.run(
                 [
@@ -142,6 +160,7 @@ class InstallerTests(unittest.TestCase):
                     "--uid", "1001",
                     "--home", "/home/alice",
                     "--disable-input",
+                    "--no-screen-toggle",
                     "--non-interactive",
                 ],
                 capture_output=True,
@@ -154,6 +173,25 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("SupplementaryGroups=video render\n", unit_ni)
             self.assertIn("Environment=QT_QPA_EGLFS_DISABLE_INPUT=1", unit_ni)
             self.assertIn("InaccessiblePaths=-/dev/input", unit_ni)
+            self.assertFalse(
+                (root_no_input / "etc" / "systemd" / "system" / "sidecar-screen.service").exists()
+            )
+            conf_ni = (root_no_input / "etc" / "linux-sidecar-client.conf").read_text(encoding="utf-8")
+            self.assertIn('SCREEN_TOGGLE_ENABLED="false"', conf_ni)
+
+            # Verify custom toggle key validation rejects bare single keys without modifiers.
+            bad_key = subprocess.run(
+                [
+                    str(INSTALL_CLIENT),
+                    "--root", str(root),
+                    "--host-address", "192.168.1.10",
+                    "--screen-toggle-key", "enter",
+                    "--non-interactive",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_key.returncode, 0)
 
             bad = subprocess.run(
                 [

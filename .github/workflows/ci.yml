@@ -35,8 +35,10 @@ jobs:
       - name: Install ruff
         run: python3 -m pip install ruff
       - name: Lint Python sources
-        run: ruff check src tests
+        run: |
+          ruff check src tests client/sidecar-screen
+          python3 -m py_compile client/sidecar-screen
       - name: Syntax-check and ShellCheck shell scripts
         run: |
-          bash -n scripts/*.sh client/screen-on client/screen-off host/sunshine/*.sh
-          shellcheck scripts/*.sh client/screen-on client/screen-off host/sunshine/*.sh
+          bash -n scripts/*.sh host/sunshine/*.sh
+          shellcheck scripts/*.sh host/sunshine/*.sh

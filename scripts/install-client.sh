@@ -23,6 +23,8 @@ RESTORE_BRIGHTNESS="auto"
 RESTORE_GETTY="true"
 INSTALL_SUDOERS=false
 ENABLE_BOOT_SCREEN_OFF=false
+SCREEN_TOGGLE_ENABLED=true
+SCREEN_TOGGLE_KEY="ctrl+alt+enter"
 DISABLE_INPUT=false
 FORCE_CONF=false
 NO_SYSTEMCTL_RELOAD=false
@@ -52,7 +54,9 @@ Options:
   --restore-brightness VAL    'auto', percent like '75%', or raw integer (default: auto)
   --restore-getty BOOL        'true' or 'false' (default: true)
   --install-sudoers           Install least-privilege /etc/sudoers.d/linux-sidecar-moonlight
-  --enable-boot-screen-off    Install headless-screen-off.service (powers off panel on boot)
+  --enable-boot-screen-off    Power off internal panel once at boot via sidecar-screen.service
+  --screen-toggle-key COMBO   Local panel toggle shortcut (default: ctrl+alt+enter)
+  --no-screen-toggle          Disable local keyboard panel toggle daemon
   --disable-input             Isolate /dev/input and disable Qt EGLFS input (display-only kiosk)
   --force-conf                Overwrite existing /etc/linux-sidecar-client.conf
   --no-systemctl-reload       Skip systemctl daemon-reload / enable calls
@@ -99,6 +103,8 @@ while [[ $# -gt 0 ]]; do
         --restore-getty) require_arg "$1" "$#"; RESTORE_GETTY="$2"; shift 2 ;;
         --install-sudoers) INSTALL_SUDOERS=true; shift ;;
         --enable-boot-screen-off) ENABLE_BOOT_SCREEN_OFF=true; shift ;;
+        --screen-toggle-key) require_arg "$1" "$#"; SCREEN_TOGGLE_KEY="$2"; shift 2 ;;
+        --no-screen-toggle) SCREEN_TOGGLE_ENABLED=false; shift ;;
         --disable-input) DISABLE_INPUT=true; shift ;;
         --force-conf) FORCE_CONF=true; shift ;;
         --no-systemctl-reload) NO_SYSTEMCTL_RELOAD=true; shift ;;
@@ -135,6 +141,12 @@ validate_safe_token "--user" "$CLIENT_USER" '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
 validate_safe_token "--drm-connector" "$DRM_CONNECTOR" '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
 validate_safe_token "--backlight-device" "$BACKLIGHT_DEVICE" '^[A-Za-z0-9_][A-Za-z0-9._-]*$'
 validate_safe_token "--restore-brightness" "$RESTORE_BRIGHTNESS" '^(auto|[0-9]+%?)$'
+validate_safe_token "--screen-toggle-key" "$SCREEN_TOGGLE_KEY" '^[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)+$'
+
+if [[ -z "$ROOT_DIR" && "$DRY_RUN" == false ]] && ! command -v python3 >/dev/null 2>&1; then
+    echo "Error: python3 is required for /usr/local/bin/sidecar-screen." >&2
+    exit 1
+fi
 
 if [[ "$APP_NAME" == *$'\n'* || "$APP_NAME" == *'"'* || "$APP_NAME" == *$'\\'* ]]; then
     echo "Error: --app-name must not contain newlines, quotes, or backslashes." >&2
@@ -225,8 +237,7 @@ install_script() {
     install -m 0755 "$src" "$dst"
 }
 
-install_script "$REPO_ROOT/client/screen-on"  "$ROOT_DIR/usr/local/bin/screen-on"
-install_script "$REPO_ROOT/client/screen-off" "$ROOT_DIR/usr/local/bin/screen-off"
+install_script "$REPO_ROOT/client/sidecar-screen" "$ROOT_DIR/usr/local/bin/sidecar-screen"
 
 CONF_DST="$ROOT_DIR/etc/linux-sidecar-client.conf"
 if [[ "$FORCE_CONF" == true || ! -e "$CONF_DST" ]]; then
@@ -238,6 +249,10 @@ SCREEN_OFF_MODE="$SCREEN_OFF_MODE"
 RESTORE_BRIGHTNESS="$RESTORE_BRIGHTNESS"
 TTY_DEVICE="/dev/$TTY_NAME"
 RESTORE_GETTY="$RESTORE_GETTY"
+BOOT_SCREEN_OFF="$ENABLE_BOOT_SCREEN_OFF"
+SCREEN_TOGGLE_ENABLED="$SCREEN_TOGGLE_ENABLED"
+SCREEN_TOGGLE_KEY="$SCREEN_TOGGLE_KEY"
+SCREEN_TOGGLE_DEBOUNCE="2.0"
 EOF
 )"
     write_file "$CONF_DST" 0644 "$CONF_CONTENT"
@@ -263,9 +278,11 @@ UNIT_CONTENT="${UNIT_CONTENT//\{\{HOST_ADDRESS\}\}/$HOST_ADDRESS}"
 UNIT_CONTENT="${UNIT_CONTENT//\{\{APP_NAME\}\}/$APP_NAME}"
 write_file "$ROOT_DIR/etc/systemd/system/$SERVICE_NAME" 0644 "$UNIT_CONTENT"
 
-if [[ "$ENABLE_BOOT_SCREEN_OFF" == true ]]; then
-    BOOT_UNIT="$(cat "$REPO_ROOT/client/headless-screen-off.service.template")"
-    write_file "$ROOT_DIR/etc/systemd/system/headless-screen-off.service" 0644 "$BOOT_UNIT"
+INSTALL_SCREEN_SERVICE=false
+if [[ "$ENABLE_BOOT_SCREEN_OFF" == true || "$SCREEN_TOGGLE_ENABLED" == true ]]; then
+    INSTALL_SCREEN_SERVICE=true
+    SCREEN_UNIT="$(cat "$REPO_ROOT/client/sidecar-screen.service.template")"
+    write_file "$ROOT_DIR/etc/systemd/system/sidecar-screen.service" 0644 "$SCREEN_UNIT"
 fi
 
 if [[ "$INSTALL_SUDOERS" == true ]]; then
@@ -310,8 +327,12 @@ if [[ -z "$ROOT_DIR" && "$NO_SYSTEMCTL_RELOAD" == false && "$DRY_RUN" == false ]
     if command -v loginctl >/dev/null 2>&1; then
         loginctl enable-linger "$CLIENT_USER" 2>/dev/null || true
     fi
-    if [[ "$ENABLE_BOOT_SCREEN_OFF" == true ]]; then
-        systemctl enable headless-screen-off.service
+    if [[ "$INSTALL_SCREEN_SERVICE" == true ]]; then
+        if [[ "$SCREEN_TOGGLE_ENABLED" == true ]]; then
+            systemctl enable --now sidecar-screen.service
+        else
+            systemctl enable sidecar-screen.service
+        fi
     fi
 fi
 
