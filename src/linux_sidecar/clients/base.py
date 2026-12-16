@@ -23,3 +23,8 @@ class ClientAdapter(abc.ABC):
     @abc.abstractmethod
     def status(self) -> dict[str, Any]:
         """Return structured client status information."""
+
+    def panel_action(self, action: str) -> tuple[bool, str]:
+        """Control the client's local DRM/backlight panel independently of streaming."""
+        del action
+        return False, f"Independent client panel control is not supported in '{self.mode}' mode."

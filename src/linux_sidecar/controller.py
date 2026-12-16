@@ -222,6 +222,19 @@ class SidecarController:
             return self.stop_screen(verbose=verbose)
         return self.start_screen(verbose=verbose)
 
+    def control_client_panel(self, action: str, verbose: bool = True) -> tuple[bool, str]:
+        errors = validate_config(self.config, require_client=True)
+        if errors:
+            msg = "; ".join(errors)
+            if verbose:
+                print(f"Error: {msg}", file=sys.stderr)
+            return False, msg
+        adapter = create_client_adapter(self.config)
+        ok, msg = adapter.panel_action(action)
+        if verbose:
+            print(msg, file=sys.stdout if ok else sys.stderr)
+        return ok, msg
+
     def hook_start(
         self,
         width: int | None = None,
@@ -352,6 +365,13 @@ class SidecarController:
             "target_mismatch": target_mismatch,
             "sudo_ok": client_info.get("sudo_ok", "unknown"),
             "display_state": client_info.get("display_state", "unknown"),
+            "drm_connector": client_info.get("drm_connector", "none"),
+            "drm_status": client_info.get("drm_status", "unknown"),
+            "drm_enabled": client_info.get("drm_enabled", "unknown"),
+            "drm_dpms": client_info.get("drm_dpms", "unknown"),
+            "backlight_device": client_info.get("backlight_device", "none"),
+            "backlight_power": client_info.get("backlight_power", "unknown"),
+            "panel_is_off": client_info.get("panel_is_off"),
         }
 
     def format_status_text(self, status: dict[str, Any]) -> str:

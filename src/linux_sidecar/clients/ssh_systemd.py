@@ -30,11 +30,15 @@ def build_ssh_base_cmd(cfg: dict[str, Any], timeout_override: int | None = None)
     return cmd
 
 
+VALID_PANEL_ACTIONS = ("on", "off", "toggle", "status")
+
+
 def parse_remote_status_output(stdout: str) -> dict[str, str]:
     result = {
         "service_state": "unknown",
         "backlight_device": "none",
         "backlight_power": "unknown",
+        "drm_connector": "none",
         "drm_status": "unknown",
         "drm_enabled": "unknown",
         "drm_dpms": "unknown",
@@ -77,6 +81,21 @@ def format_display_state(remote: dict[str, str]) -> str:
     if drm_dpms != "unknown":
         return f"DPMS {drm_dpms}"
     return "unknown"
+
+
+def infer_panel_is_off(remote: dict[str, str]) -> bool | None:
+    drm_status = remote.get("drm_status", "unknown")
+    drm_enabled = remote.get("drm_enabled", "unknown")
+    bl_power = remote.get("backlight_power", "unknown")
+    if drm_status not in ("unknown", "") and drm_status != "connected":
+        return True
+    if drm_enabled not in ("unknown", "") and drm_enabled != "enabled":
+        return True
+    if bl_power not in ("unknown", "") and bl_power != "0":
+        return True
+    if drm_status == "connected" or drm_enabled == "enabled" or bl_power == "0":
+        return False
+    return None
 
 
 def format_service_state(remote: dict[str, str]) -> str:
@@ -144,6 +163,39 @@ class SshSystemdClientAdapter(ClientAdapter):
             return True, f"Stopped {str_field(self.config, 'client_service', 'moonlight.service')} on {host}."
         return False, f"remote stop failed: {err}"
 
+    def panel_action(self, action: str) -> tuple[bool, str]:
+        if action not in VALID_PANEL_ACTIONS:
+            return (
+                False,
+                f"Invalid panel action '{action}'. Must be one of: {', '.join(VALID_PANEL_ACTIONS)}.",
+            )
+        host = str_field(self.config, "client_host")
+        if not host:
+            return False, "client_host is required when client_mode is 'ssh-systemd'."
+        use_sudo = bool(self.config.get("use_sudo", True))
+        prefix = "sudo -n " if (use_sudo and action != "status") else ""
+        remote_cmd = f"{prefix}/usr/local/bin/sidecar-screen {shlex.quote(action)}"
+        timeout = int(self.config.get("ssh_timeout_sec", 3))
+        ssh_cmd = build_ssh_base_cmd(self.config) + [remote_cmd]
+        try:
+            res = subprocess.run(
+                ssh_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 10,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"SSH command timed out connecting to {host}."
+        except OSError as exc:
+            return False, f"Failed to execute ssh: {exc}"
+        if res.returncode == 0:
+            out = res.stdout.strip()
+            if action == "status" and out:
+                return True, out
+            return True, f"Client panel action '{action}' completed on {host}."
+        err = res.stderr.strip() or f"ssh exited with status {res.returncode}"
+        return False, f"Failed to run panel action '{action}' on {host}: {err}"
+
     def status(self) -> dict[str, Any]:
         client_host = str_field(self.config, "client_host")
         client_user = effective_client_user(self.config)
@@ -173,7 +225,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 )
 
             drm_snippet = (
-                'drm_st=unknown; drm_en=unknown; drm_dpms=unknown; drm_c=""; '
+                'drm_conn=none; drm_st=unknown; drm_en=unknown; drm_dpms=unknown; drm_c=""; '
                 'if [ -r /run/linux-sidecar/drm_connector ]; then '
                 'saved_c=$(cat /run/linux-sidecar/drm_connector 2>/dev/null || true); '
                 'case "$saved_c" in ""|*/*) ;; *) '
@@ -193,6 +245,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'done; '
                 'fi; '
                 'if [ -n "$drm_c" ]; then '
+                'drm_conn=$(basename "$drm_c"); '
                 'drm_st=$(cat "$drm_c/status" 2>/dev/null || echo unknown); '
                 'drm_en=$(cat "$drm_c/enabled" 2>/dev/null || echo unknown); '
                 'drm_dpms=$(cat "$drm_c/dpms" 2>/dev/null || echo unknown); '
@@ -238,9 +291,9 @@ class SshSystemdClientAdapter(ClientAdapter):
                 f'{drm_snippet}; '
                 f'{extra_snippet}; '
                 'printf "service_state=%s\\nbacklight_device=%s\\nbacklight_power=%s\\n'
-                'drm_status=%s\\ndrm_enabled=%s\\ndrm_dpms=%s\\nexec_target=%s\\n'
+                'drm_connector=%s\\ndrm_status=%s\\ndrm_enabled=%s\\ndrm_dpms=%s\\nexec_target=%s\\n'
                 'moonlight_sockets=%s\\nmoonlight_streaming=%s\\nmoonlight_error=%s\\nsudo_ok=%s\\n" '
-                '"$svc" "$bl_dev" "$bl_pow" "$drm_st" "$drm_en" "$drm_dpms" "$exec_t" '
+                '"$svc" "$bl_dev" "$bl_pow" "$drm_conn" "$drm_st" "$drm_en" "$drm_dpms" "$exec_t" '
                 '"$socks" "$ml_stream" "$ml_err" "$sudo_ok"'
             )
             remote_probe = f"sh -c {shlex.quote(probe_script)}"
@@ -265,9 +318,11 @@ class SshSystemdClientAdapter(ClientAdapter):
             "raw_service_state": remote_info["service_state"],
             "backlight_device": remote_info["backlight_device"],
             "backlight_power": remote_info["backlight_power"],
+            "drm_connector": remote_info["drm_connector"],
             "drm_status": remote_info["drm_status"],
             "drm_enabled": remote_info["drm_enabled"],
             "drm_dpms": remote_info["drm_dpms"],
+            "panel_is_off": infer_panel_is_off(remote_info) if online else None,
             "exec_target": remote_info["exec_target"],
             "moonlight_sockets": remote_info["moonlight_sockets"],
             "moonlight_streaming": remote_info["moonlight_streaming"] == "1",

@@ -146,6 +146,11 @@ class InstallerTests(unittest.TestCase):
             ).read_text(encoding="utf-8")
             self.assertIn("ExecStart=/usr/local/bin/sidecar-screen watch", screen_unit)
             self.assertFalse((root / "etc" / "systemd" / "system" / "headless-screen-off.service").exists())
+            sudoers_text = (
+                root / "etc" / "sudoers.d" / "linux-sidecar-moonlight"
+            ).read_text(encoding="utf-8")
+            self.assertIn("/usr/local/bin/sidecar-screen on", sudoers_text)
+            self.assertIn("/usr/local/bin/sidecar-screen toggle", sudoers_text)
 
             # Verify --disable-input isolates /dev/input and --no-screen-toggle skips sidecar-screen.service.
             root_no_input = pathlib.Path(tmp) / "stage_no_input"

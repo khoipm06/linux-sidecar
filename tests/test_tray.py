@@ -152,6 +152,19 @@ class TrayTests(unittest.TestCase):
                 self.assertEqual(tray.indicator.icon_theme_path, "")
                 self.assertEqual(_FakeGLib.prgname, "linux-sidecar")
                 self.assertEqual(_FakeGLib.app_name, "Linux Sidecar")
+                self.assertFalse(tray.item_panel_toggle.sensitive)
+
+                with patch.object(
+                    ctrl,
+                    "control_client_panel",
+                    return_value=(True, "Client panel action 'toggle' completed"),
+                ) as panel_mock:
+                    tray._on_panel_toggle_clicked(None)
+                    for _ in range(100):
+                        if not tray.is_busy:
+                            break
+                        threading.Event().wait(0.01)
+                    panel_mock.assert_called_once_with("toggle", verbose=False)
 
                 tray._on_toggle_clicked(None)
                 for _ in range(100):

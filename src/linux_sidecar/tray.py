@@ -136,6 +136,11 @@ class SidecarTray:
         self.item_client = self.Gtk.MenuItem(label="Client: checking...")
         self.item_client.set_sensitive(False)
         menu.append(self.item_client)
+
+        self.item_panel_toggle = self.Gtk.MenuItem(label="Client Panel (DRM): Toggle")
+        self.item_panel_toggle.set_sensitive(False)
+        self.item_panel_toggle.connect("activate", self._on_panel_toggle_clicked)
+        menu.append(self.item_panel_toggle)
         menu.append(self.Gtk.SeparatorMenuItem())
 
         self.item_refresh = self.Gtk.MenuItem(label="Refresh Status")
@@ -190,6 +195,33 @@ class SidecarTray:
                 f"Linux Sidecar: {title_action}" if success else "Linux Sidecar: Error",
                 msg,
                 icon=icon,
+                urgency="normal" if success else "critical",
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_panel_toggle_clicked(self, _widget: Any) -> None:
+        if self.is_busy:
+            return
+        self.is_busy = True
+        self.item_panel_toggle.set_label("Client Panel (DRM): Updating...")
+        self.item_panel_toggle.set_sensitive(False)
+
+        def worker() -> None:
+            try:
+                with self._config_lock:
+                    self.controller.reload_config()
+                    success, msg = self.controller.control_client_panel("toggle", verbose=False)
+            except Exception as exc:
+                success = False
+                msg = str(exc) or "Unexpected error toggling client panel."
+            finally:
+                self.GLib.idle_add(self._after_toggle)
+
+            self.controller.notify(
+                "Linux Sidecar: Client Panel" if success else "Linux Sidecar: Panel Error",
+                msg,
+                icon=notification_icon(active=True) if success else "dialog-error",
                 urgency="normal" if success else "critical",
             )
 
@@ -273,10 +305,16 @@ class SidecarTray:
 
         if st["client_mode"] == "manual":
             self.item_client.set_label("Client: Moonlight (connect from any device)")
+            self.item_panel_toggle.set_label("Client Panel (DRM): Unavailable (manual mode)")
+            self.item_panel_toggle.set_sensitive(False)
         elif st["client_mode"] == "command":
             self.item_client.set_label(f"{st['client_name']}: {st['service_state']}")
+            self.item_panel_toggle.set_label("Client Panel (DRM): Unavailable (command mode)")
+            self.item_panel_toggle.set_sensitive(False)
         elif not st["client_host"]:
             self.item_client.set_label("Client: Not configured")
+            self.item_panel_toggle.set_label("Client Panel (DRM): Not configured")
+            self.item_panel_toggle.set_sensitive(False)
         elif st["client_online"]:
             label = (
                 f"{st['client_name']} ({st['client_host']}): "
@@ -285,8 +323,18 @@ class SidecarTray:
             if st.get("target_mismatch"):
                 label += f" [target mismatch: {st.get('exec_target')}]"
             self.item_client.set_label(label)
+            panel_off = st.get("panel_is_off")
+            if panel_off is True:
+                self.item_panel_toggle.set_label("Client Panel (DRM): Turn On")
+            elif panel_off is False:
+                self.item_panel_toggle.set_label("Client Panel (DRM): Turn Off")
+            else:
+                self.item_panel_toggle.set_label("Client Panel (DRM): Toggle")
+            self.item_panel_toggle.set_sensitive(True)
         else:
             self.item_client.set_label(f"{st['client_name']} ({st['client_host']}): Offline")
+            self.item_panel_toggle.set_label("Client Panel (DRM): Offline")
+            self.item_panel_toggle.set_sensitive(False)
 
         if send_notification:
             state_str = "ACTIVE" if active else "INACTIVE"

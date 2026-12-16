@@ -431,6 +431,53 @@ echo "systemctl $*" >> "{log_file}"
                 self.assertTrue(ok)
                 self.assertEqual(events, ["stop", "start"])
 
+    def test_independent_client_panel_cli_and_ssh_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir, state_dir, log_file = self._setup_fake_kde_host(root)
+            write_exec(
+                bin_dir,
+                "ssh",
+                f"""
+echo "ssh $*" >> "{log_file}"
+if [[ "$*" == *"sidecar-screen status"* ]]; then
+  echo "state=off"
+  echo "connector=card1-eDP-1"
+fi
+exit 0
+""",
+            )
+            cfg_path = root / "config.json"
+            cfg_path.write_text(
+                json.dumps({
+                    "display_backend": "kde-wayland",
+                    "client_mode": "ssh-systemd",
+                    "client_host": "192.0.2.10",
+                    "client_user": "alice",
+                    "use_sudo": True,
+                }),
+                encoding="utf-8",
+            )
+            env = {
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "XDG_SESSION_TYPE": "wayland",
+                "XDG_CURRENT_DESKTOP": "KDE",
+            }
+            rc_on, out_on, err_on = self._run_cli(["--config", str(cfg_path), "panel", "on"], env)
+            self.assertEqual(rc_on, 0, err_on)
+            self.assertIn("completed", out_on)
+            # Independent panel command must not create a virtual monitor or touch moonlight.service.
+            self.assertFalse((state_dir / "virtual").exists())
+
+            rc_st, out_st, err_st = self._run_cli(["--config", str(cfg_path), "panel", "status"], env)
+            self.assertEqual(rc_st, 0, err_st)
+            self.assertIn("connector=card1-eDP-1", out_st)
+
+            logged = log_file.read_text(encoding="utf-8")
+            self.assertIn("sudo -n /usr/local/bin/sidecar-screen on", logged)
+            self.assertIn("/usr/local/bin/sidecar-screen status", logged)
+            self.assertNotIn("moonlight.service", logged)
+
 
 if __name__ == "__main__":
     unittest.main()

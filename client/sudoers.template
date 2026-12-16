@@ -1,2 +1,2 @@
-# Allow SSH user to start, stop, and query the Moonlight kiosk unit without a password.
-{{CLIENT_USER}} ALL=(root) NOPASSWD: {{SYSTEMCTL_BIN}} start {{SERVICE_NAME}}, {{SYSTEMCTL_BIN}} stop {{SERVICE_NAME}}, {{SYSTEMCTL_BIN}} restart {{SERVICE_NAME}}, {{SYSTEMCTL_BIN}} is-active {{SERVICE_NAME}}
+# Allow SSH user to manage the Moonlight kiosk unit and local display panel without a password.
+{{CLIENT_USER}} ALL=(root) NOPASSWD: {{SYSTEMCTL_BIN}} start {{SERVICE_NAME}}, {{SYSTEMCTL_BIN}} stop {{SERVICE_NAME}}, {{SYSTEMCTL_BIN}} restart {{SERVICE_NAME}}, {{SYSTEMCTL_BIN}} is-active {{SERVICE_NAME}}, /usr/local/bin/sidecar-screen on, /usr/local/bin/sidecar-screen off, /usr/local/bin/sidecar-screen toggle, /usr/local/bin/sidecar-screen status

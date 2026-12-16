@@ -330,6 +330,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("off", aliases=["stop"], help="Stop client session and remove virtual display.")
     sub.add_parser("toggle", help="Toggle the wireless extended display.")
 
+    p_panel = sub.add_parser(
+        "panel",
+        help="Control the client's local DRM/backlight panel independently of streaming.",
+    )
+    p_panel.add_argument(
+        "panel_action",
+        choices=("on", "off", "toggle", "status"),
+        help="Panel power action to run on the client via sidecar-screen.",
+    )
+
     p_status = sub.add_parser("status", help="Show host and client status.")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="Output JSON.")
 
@@ -458,6 +468,10 @@ def main(argv: list[str] | None = None, default_command: str | None = None) -> i
 
     if args.command == "toggle":
         ok, _ = controller.toggle_screen(verbose=True)
+        return 0 if ok else 1
+
+    if args.command == "panel":
+        ok, _ = controller.control_client_panel(args.panel_action, verbose=True)
         return 0 if ok else 1
 
     if args.command == "status":
