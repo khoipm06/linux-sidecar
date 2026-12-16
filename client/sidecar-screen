@@ -5,21 +5,124 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import os
 import pathlib
 import re
+import select
 import shutil
+import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 DEFAULT_CONF_PATH = "/etc/linux-sidecar-client.conf"
 INTERNAL_DRM_PATTERNS = ("card*-eDP-*", "card*-LVDS-*", "card*-DSI-*")
 PERCENT_RE = re.compile(r"^([0-9]+)%$")
+
+EV_SYN = 0x00
+EV_KEY = 0x01
+SYN_DROPPED = 3
+INPUT_EVENT_STRUCT = struct.Struct("llHHI")
+EVENT_SIZE = INPUT_EVENT_STRUCT.size
+RESCAN_INTERVAL_SEC = 5.0
+
+MODIFIER_KEYCODES: dict[str, frozenset[int]] = {
+    "ctrl": frozenset({29, 97}),
+    "control": frozenset({29, 97}),
+    "leftctrl": frozenset({29}),
+    "lctrl": frozenset({29}),
+    "rightctrl": frozenset({97}),
+    "rctrl": frozenset({97}),
+    "alt": frozenset({56, 100}),
+    "leftalt": frozenset({56}),
+    "lalt": frozenset({56}),
+    "rightalt": frozenset({100}),
+    "ralt": frozenset({100}),
+    "shift": frozenset({42, 54}),
+    "leftshift": frozenset({42}),
+    "lshift": frozenset({42}),
+    "rightshift": frozenset({54}),
+    "rshift": frozenset({54}),
+    "super": frozenset({125, 126}),
+    "meta": frozenset({125, 126}),
+    "win": frozenset({125, 126}),
+    "leftmeta": frozenset({125}),
+    "leftsuper": frozenset({125}),
+    "rightmeta": frozenset({126}),
+    "rightsuper": frozenset({126}),
+}
+
+TRIGGER_KEYCODES: dict[str, frozenset[int]] = {
+    "esc": frozenset({1}),
+    "escape": frozenset({1}),
+    "1": frozenset({2}),
+    "2": frozenset({3}),
+    "3": frozenset({4}),
+    "4": frozenset({5}),
+    "5": frozenset({6}),
+    "6": frozenset({7}),
+    "7": frozenset({8}),
+    "8": frozenset({9}),
+    "9": frozenset({10}),
+    "0": frozenset({11}),
+    "backspace": frozenset({14}),
+    "tab": frozenset({15}),
+    "q": frozenset({16}),
+    "w": frozenset({17}),
+    "e": frozenset({18}),
+    "r": frozenset({19}),
+    "t": frozenset({20}),
+    "y": frozenset({21}),
+    "u": frozenset({22}),
+    "i": frozenset({23}),
+    "o": frozenset({24}),
+    "p": frozenset({25}),
+    "enter": frozenset({28, 96}),
+    "return": frozenset({28, 96}),
+    "a": frozenset({30}),
+    "s": frozenset({31}),
+    "d": frozenset({32}),
+    "f": frozenset({33}),
+    "g": frozenset({34}),
+    "h": frozenset({35}),
+    "j": frozenset({36}),
+    "k": frozenset({37}),
+    "l": frozenset({38}),
+    "z": frozenset({44}),
+    "x": frozenset({45}),
+    "c": frozenset({46}),
+    "v": frozenset({47}),
+    "b": frozenset({48}),
+    "n": frozenset({49}),
+    "m": frozenset({50}),
+    "space": frozenset({57}),
+    "f1": frozenset({59}),
+    "f2": frozenset({60}),
+    "f3": frozenset({61}),
+    "f4": frozenset({62}),
+    "f5": frozenset({63}),
+    "f6": frozenset({64}),
+    "f7": frozenset({65}),
+    "f8": frozenset({66}),
+    "f9": frozenset({67}),
+    "f10": frozenset({68}),
+    "scrolllock": frozenset({70}),
+    "f11": frozenset({87}),
+    "f12": frozenset({88}),
+    "kpenter": frozenset({96}),
+    "sysrq": frozenset({99}),
+    "pause": frozenset({119}),
+}
+DEFAULT_COMBO = (
+    (MODIFIER_KEYCODES["ctrl"], MODIFIER_KEYCODES["alt"]),
+    TRIGGER_KEYCODES["enter"],
+)
 
 
 @dataclass
@@ -451,10 +554,273 @@ def format_status(cfg: ClientConfig) -> str:
     )
 
 
+def parse_key_combo(spec: str) -> tuple[tuple[frozenset[int], ...], frozenset[int]]:
+    tokens = [tok.strip().lower() for tok in spec.split("+") if tok.strip()]
+    modifiers: list[frozenset[int]] = []
+    triggers: list[frozenset[int]] = []
+    for tok in tokens:
+        if tok in MODIFIER_KEYCODES:
+            group = MODIFIER_KEYCODES[tok]
+            if group not in modifiers:
+                modifiers.append(group)
+        elif tok in TRIGGER_KEYCODES:
+            triggers.append(TRIGGER_KEYCODES[tok])
+        else:
+            print(
+                f"Warning: unknown key token '{tok}' in SCREEN_TOGGLE_KEY='{spec}'; "
+                "using default 'ctrl+alt+enter'.",
+                file=sys.stderr,
+            )
+            return DEFAULT_COMBO
+
+    if not modifiers or len(triggers) != 1:
+        print(
+            f"Warning: SCREEN_TOGGLE_KEY='{spec}' must specify at least one modifier and one trigger key; "
+            "using default 'ctrl+alt+enter'.",
+            file=sys.stderr,
+        )
+        return DEFAULT_COMBO
+
+    return tuple(modifiers), triggers[0]
+
+
+class ComboTracker:
+    def __init__(
+        self,
+        modifiers: tuple[frozenset[int], ...],
+        triggers: frozenset[int],
+        debounce_sec: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.modifiers = modifiers
+        self.triggers = triggers
+        self.debounce_sec = max(debounce_sec, 0.0)
+        self._clock = clock
+        self._pressed: dict[str, set[int]] = {}
+        self._last_trigger: float | None = None
+
+    def drop_device(self, device_key: str) -> None:
+        self._pressed.pop(device_key, None)
+
+    def process_event(self, device_key: str, ev_type: int, ev_code: int, ev_value: int) -> bool:
+        if ev_type == EV_SYN and ev_code == SYN_DROPPED:
+            self._pressed.pop(device_key, None)
+            return False
+        if ev_type != EV_KEY:
+            return False
+        if ev_value == 2:
+            return False
+
+        held = self._pressed.setdefault(device_key, set())
+        if ev_value == 0:
+            held.discard(ev_code)
+            return False
+        if ev_value != 1:
+            return False
+
+        held.add(ev_code)
+        if ev_code not in self.triggers:
+            return False
+        if not all(held.intersection(group) for group in self.modifiers):
+            return False
+
+        now = self._clock()
+        if self._last_trigger is not None and (now - self._last_trigger) < self.debounce_sec:
+            return False
+        self._last_trigger = now
+        return True
+
+
+def decode_input_events(data: bytes) -> list[tuple[int, int, int]]:
+    events: list[tuple[int, int, int]] = []
+    limit = (len(data) // EVENT_SIZE) * EVENT_SIZE
+    for offset in range(0, limit, EVENT_SIZE):
+        _, _, ev_type, ev_code, ev_value = INPUT_EVENT_STRUCT.unpack_from(data, offset)
+        events.append((ev_type, ev_code, ev_value))
+    return events
+
+
+def _sysfs_event_is_keyboard(event_dir: pathlib.Path) -> bool:
+    ev_raw = _read_text(event_dir / "device" / "capabilities" / "ev")
+    key_raw = _read_text(event_dir / "device" / "capabilities" / "key")
+    if not ev_raw or not key_raw:
+        return False
+    try:
+        ev_mask = int(ev_raw.split()[-1], 16)
+        key_low = int(key_raw.split()[-1], 16)
+    except (ValueError, IndexError):
+        return False
+    has_ev_key = bool(ev_mask & (1 << EV_KEY))
+    # Require KEY_ENTER (28) and KEY_LEFTCTRL (29) in the lowest capability word.
+    req_keys = (1 << 28) | (1 << 29)
+    return has_ev_key and (key_low & req_keys) == req_keys
+
+
+def discover_keyboard_devices(
+    input_dir: pathlib.Path,
+    sysfs_root: pathlib.Path = pathlib.Path("/sys"),
+) -> list[str]:
+    seen: set[str] = set()
+    devices: list[str] = []
+
+    for sub in ("by-path", "by-id"):
+        sub_dir = input_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        for entry in sorted(sub_dir.glob("*-event-kbd")):
+            resolved = os.path.realpath(str(entry))
+            if resolved not in seen and os.path.exists(resolved):
+                seen.add(resolved)
+                devices.append(resolved)
+
+    if devices:
+        return devices
+
+    sysfs_input = sysfs_root / "class" / "input"
+    if not sysfs_input.is_dir():
+        return devices
+
+    for ev_dir in sorted(sysfs_input.glob("event*")):
+        if not _sysfs_event_is_keyboard(ev_dir):
+            continue
+        dev_node = input_dir / ev_dir.name
+        if dev_node.exists():
+            resolved = os.path.realpath(str(dev_node))
+            if resolved not in seen:
+                seen.add(resolved)
+                devices.append(resolved)
+    return devices
+
+
+def drain_fd_events(
+    fd: int,
+    device_key: str,
+    tracker: ComboTracker,
+    on_trigger: Callable[[], object],
+) -> bool:
+    while True:
+        try:
+            chunk = os.read(fd, EVENT_SIZE * 64)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return True
+            tracker.drop_device(device_key)
+            return False
+        if not chunk:
+            tracker.drop_device(device_key)
+            return False
+        for ev_type, ev_code, ev_value in decode_input_events(chunk):
+            if tracker.process_event(device_key, ev_type, ev_code, ev_value):
+                on_trigger()
+
+
+def run_boot_screen_off_once(cfg: ClientConfig) -> bool:
+    if not cfg.boot_screen_off:
+        return False
+    sentinel = cfg.state_dir / "boot_screen_off_done"
+    if sentinel.exists():
+        return False
+    screen_off(cfg, restore_tty=False)
+    try:
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        sentinel.write_text("1\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
+def watch_loop(cfg: ClientConfig, once: bool = False) -> int:
+    run_boot_screen_off_once(cfg)
+    if once:
+        toggle_screen(cfg)
+        return 0
+    if not cfg.screen_toggle_enabled:
+        return 0
+
+    modifiers, triggers = parse_key_combo(cfg.screen_toggle_key)
+    tracker = ComboTracker(modifiers, triggers, debounce_sec=cfg.screen_toggle_debounce)
+    running = True
+
+    def _stop(_signum: int, _frame: object) -> None:
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    open_fds: dict[int, str] = {}
+    open_paths: dict[str, int] = {}
+
+    def close_fd(fd: int) -> None:
+        path = open_fds.pop(fd, None)
+        if path is not None:
+            open_paths.pop(path, None)
+            tracker.drop_device(path)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def rescan_devices() -> None:
+        found = set(discover_keyboard_devices(cfg.input_dir, cfg.sysfs_root))
+        for path, fd in list(open_paths.items()):
+            if path not in found:
+                close_fd(fd)
+        for path in sorted(found):
+            if path in open_paths:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            open_fds[fd] = path
+            open_paths[path] = fd
+
+    try:
+        rescan_devices()
+        last_scan = time.monotonic()
+        while running:
+            now = time.monotonic()
+            if (now - last_scan) >= RESCAN_INTERVAL_SEC:
+                rescan_devices()
+                last_scan = now
+
+            if not open_fds:
+                time.sleep(0.5)
+                continue
+
+            timeout = max(0.1, min(1.0, RESCAN_INTERVAL_SEC - (time.monotonic() - last_scan)))
+            try:
+                readable, _, _ = select.select(list(open_fds.keys()), [], [], timeout)
+            except (InterruptedError, ValueError, OSError):
+                rescan_devices()
+                last_scan = time.monotonic()
+                continue
+
+            need_rescan = False
+            for fd in readable:
+                path = open_fds.get(fd)
+                if path is None:
+                    continue
+                alive = drain_fd_events(fd, path, tracker, lambda: toggle_screen(cfg))
+                if not alive:
+                    close_fd(fd)
+                    need_rescan = True
+            if need_rescan:
+                rescan_devices()
+                last_scan = time.monotonic()
+    finally:
+        for fd in list(open_fds.keys()):
+            close_fd(fd)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sidecar-screen",
-        description="Local display power controller for Linux Sidecar clients.",
+        description="Local display power and hotkey controller for Linux Sidecar clients.",
     )
     parser.add_argument("--config", type=pathlib.Path, default=None, help="Override client config path.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -467,6 +833,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("toggle", help="Toggle the local display panel between off and on.")
     sub.add_parser("status", help="Print local display power state.")
+    watch_p = sub.add_parser("watch", help="Watch keyboard input devices for the toggle shortcut.")
+    watch_p.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single toggle pass and exit (for CLI or test verification).",
+    )
     return parser
 
 
@@ -483,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         print(format_status(cfg))
         return 0
+    if args.command == "watch":
+        return watch_loop(cfg, once=args.once)
     return 1
 
 

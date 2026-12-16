@@ -264,6 +264,152 @@ class ClientScreenTests(unittest.TestCase):
             )
             self.assertIn("state=off", res_st2.stdout)
 
+    def test_combo_tracker_filtering_debounce_syn_dropped_and_disconnect(self) -> None:
+        mod = _load_sidecar_screen_module()
+        now = [10.0]
+        mods, trigs = mod.parse_key_combo("ctrl+alt+enter")
+        tracker = mod.ComboTracker(mods, trigs, debounce_sec=2.0, clock=lambda: now[0])
+
+        # Single trigger key without modifiers must not fire.
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 0))
+
+        # Missing one modifier (only LeftCtrl held) must not fire.
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 29, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 0))
+
+        # Both modifiers held (LeftCtrl + RightAlt), wrong trigger key (Space=57) must not fire.
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 100, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 57, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 57, 0))
+
+        # Correct trigger (Enter=28) while modifiers held fires once.
+        self.assertTrue(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+        # Auto-repeat (value=2) is ignored.
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 2))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 0))
+
+        # Re-pressing within 2.0s debounce window is suppressed.
+        now[0] = 11.5
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 0))
+
+        # After debounce expires, releasing Alt before pressing Enter must not fire.
+        now[0] = 12.5
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 100, 0))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 0))
+
+        # RightCtrl (97) + LeftAlt (56) + Enter fires after debounce.
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 29, 0))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 97, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 56, 1))
+        self.assertTrue(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 0))
+
+        # SYN_DROPPED clears held modifiers so stale state cannot trigger later.
+        now[0] = 15.0
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_SYN, mod.SYN_DROPPED, 0))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+
+        # Disconnect clears device state cleanly.
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 29, 1))
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 56, 1))
+        tracker.drop_device("kbd0")
+        self.assertFalse(tracker.process_event("kbd0", mod.EV_KEY, 28, 1))
+
+    def test_parse_key_combo_custom_and_invalid_fallback(self) -> None:
+        mod = _load_sidecar_screen_module()
+        mods, trig = mod.parse_key_combo("Super+Shift+F12")
+        self.assertEqual(mods, (mod.MODIFIER_KEYCODES["super"], mod.MODIFIER_KEYCODES["shift"]))
+        self.assertEqual(trig, mod.TRIGGER_KEYCODES["f12"])
+
+        # Bare trigger without modifiers falls back to default ctrl+alt+enter.
+        self.assertEqual(mod.parse_key_combo("enter"), mod.DEFAULT_COMBO)
+        self.assertEqual(mod.parse_key_combo("ctrl+nonexistent"), mod.DEFAULT_COMBO)
+
+    def test_discover_keyboard_devices_dedup_and_sysfs_fallback(self) -> None:
+        mod = _load_sidecar_screen_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            input_dir = root / "dev" / "input"
+            by_path = input_dir / "by-path"
+            by_id = input_dir / "by-id"
+            by_path.mkdir(parents=True)
+            by_id.mkdir(parents=True)
+            ev0 = input_dir / "event0"
+            ev0.write_bytes(b"")
+            (by_path / "platform-i8042-event-kbd").symlink_to(ev0)
+            (by_id / "usb-kbd-event-kbd").symlink_to(ev0)
+
+            found = mod.discover_keyboard_devices(input_dir, root / "sys")
+            self.assertEqual(found, [os.path.realpath(str(ev0))])
+
+            # Without by-path/by-id symlinks, fall back to sysfs capabilities.
+            (by_path / "platform-i8042-event-kbd").unlink()
+            (by_id / "usb-kbd-event-kbd").unlink()
+            caps = root / "sys" / "class" / "input" / "event0" / "device" / "capabilities"
+            caps.mkdir(parents=True)
+            (caps / "ev").write_text("120013\n", encoding="utf-8")
+            (caps / "key").write_text("0 30000000\n", encoding="utf-8")
+            found_fb = mod.discover_keyboard_devices(input_dir, root / "sys")
+            self.assertEqual(found_fb, [os.path.realpath(str(ev0))])
+
+    def test_drain_fd_events_decodes_packed_input_events_and_watch_once_boot_off(self) -> None:
+        mod = _load_sidecar_screen_module()
+        r_fd, w_fd = os.pipe()
+        os.set_blocking(r_fd, False)
+        triggered = []
+        mods, trigs = mod.parse_key_combo("ctrl+alt+enter")
+        tracker = mod.ComboTracker(mods, trigs, debounce_sec=2.0, clock=lambda: 100.0)
+        try:
+            payload = b"".join([
+                mod.INPUT_EVENT_STRUCT.pack(0, 0, mod.EV_KEY, 29, 1),
+                mod.INPUT_EVENT_STRUCT.pack(0, 0, mod.EV_KEY, 56, 1),
+                mod.INPUT_EVENT_STRUCT.pack(0, 0, mod.EV_KEY, 28, 1),
+                mod.INPUT_EVENT_STRUCT.pack(0, 0, mod.EV_KEY, 28, 0),
+            ])
+            os.write(w_fd, payload)
+            alive = mod.drain_fd_events(r_fd, "pipe0", tracker, lambda: triggered.append(1))
+            self.assertTrue(alive)
+            self.assertEqual(triggered, [1])
+
+            os.close(w_fd)
+            w_fd = -1
+            self.assertFalse(mod.drain_fd_events(r_fd, "pipe0", tracker, lambda: triggered.append(2)))
+        finally:
+            os.close(r_fd)
+            if w_fd >= 0:
+                os.close(w_fd)
+
+        # Verify boot-off sentinel runs once per boot and watch --once toggles state.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            paths = self._create_fake_sysfs(root, with_enabled=True, with_fb0=True)
+            res = self._run_screen(
+                ["watch", "--once"],
+                paths,
+                {"BOOT_SCREEN_OFF": "true", "SCREEN_TOGGLE_ENABLED": "true"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((paths["state"] / "boot_screen_off_done").is_file())
+            # Boot-off powered panel off, then --once toggled it back on (status=detect, bl_power=0).
+            self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "detect")
+            self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "0")
+
+            # Subsequent watch with SCREEN_TOGGLE_ENABLED=false must not re-blank because sentinel exists.
+            (paths["drm"] / "status").write_text("connected\n", encoding="utf-8")
+            (paths["drm"] / "enabled").write_text("enabled\n", encoding="utf-8")
+            res2 = self._run_screen(
+                ["watch"],
+                paths,
+                {"BOOT_SCREEN_OFF": "true", "SCREEN_TOGGLE_ENABLED": "false"},
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "connected")
+            self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "0")
+
 
 if __name__ == "__main__":
     unittest.main()
