@@ -5,6 +5,7 @@ GenericName=Wireless Extended Display
 Comment=Manage a wireless extended display over Sunshine and Moonlight
 Exec={{BIN_PATH}} gui
 Icon=linux-sidecar
+StartupWMClass=linux-sidecar
 Terminal=false
 Categories=Utility;Settings;HardwareSettings;
 Actions=Tray;TurnOn;TurnOff;Toggle;

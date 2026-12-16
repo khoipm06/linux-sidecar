@@ -7,7 +7,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from linux_sidecar.icons import icon_file_path
+from linux_sidecar.icons import (
+    APP_ID,
+    APP_NAME,
+    configure_app_identity,
+    icon_file_path,
+    tray_icon_spec,
+)
 from linux_sidecar.theme import (
     choose_fallback_gtk_theme,
     find_installed_gtk3_themes,
@@ -196,6 +202,7 @@ class ThemeAndIconsTests(unittest.TestCase):
         for active in (True, False):
             path = icon_file_path(active=active)
             self.assertTrue(path.is_file(), f"Missing icon: {path}")
+            self.assertEqual(tray_icon_spec(active=active), str(path))
             content = path.read_text(encoding="utf-8")
             root = ET.fromstring(content)
             self.assertTrue(root.tag.endswith("svg"))
@@ -203,6 +210,29 @@ class ThemeAndIconsTests(unittest.TestCase):
             self.assertNotIn("lineargradient", lower)
             self.assertNotIn("radialgradient", lower)
             self.assertNotIn("<filter", lower)
+
+    def test_configure_app_identity_sets_prgname_and_default_icon(self) -> None:
+        recorded: dict[str, str] = {}
+
+        class _FakeGLib:
+            @staticmethod
+            def set_prgname(val: str) -> None:
+                recorded["prgname"] = val
+
+            @staticmethod
+            def set_application_name(val: str) -> None:
+                recorded["app_name"] = val
+
+        class _FakeGtk:
+            class Window:
+                @staticmethod
+                def set_default_icon_from_file(path: str) -> None:
+                    recorded["icon_file"] = path
+
+        configure_app_identity(_FakeGLib, _FakeGtk)
+        self.assertEqual(recorded["prgname"], APP_ID)
+        self.assertEqual(recorded["app_name"], APP_NAME)
+        self.assertEqual(recorded["icon_file"], str(icon_file_path(active=True)))
 
 
 if __name__ == "__main__":

@@ -82,10 +82,9 @@ class InstallerTests(unittest.TestCase):
             self.assertTrue((bin_dir / "linux-sidecar-tray").exists())
             self.assertTrue((app_dir / "linux-sidecar.desktop").exists())
             self.assertTrue((auto_dir / "linux-sidecar-tray.desktop").exists())
-            self.assertIn(
-                "Icon=linux-sidecar",
-                (app_dir / "linux-sidecar.desktop").read_text(encoding="utf-8"),
-            )
+            desktop_text = (app_dir / "linux-sidecar.desktop").read_text(encoding="utf-8")
+            self.assertIn("Icon=linux-sidecar", desktop_text)
+            self.assertIn("StartupWMClass=linux-sidecar", desktop_text)
             self.assertTrue((icons_dir / "hicolor" / "scalable" / "apps" / "linux-sidecar.svg").exists())
             self.assertTrue(
                 (icons_dir / "hicolor" / "scalable" / "apps" / "linux-sidecar-inactive.svg").exists()

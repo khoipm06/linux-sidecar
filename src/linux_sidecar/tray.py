@@ -13,10 +13,9 @@ from typing import Any
 from linux_sidecar.config import save_config, validate_config
 from linux_sidecar.controller import SidecarController
 from linux_sidecar.icons import (
-    ICON_NAME_ACTIVE,
-    ICON_NAME_INACTIVE,
-    assets_dir,
+    configure_app_identity,
     notification_icon,
+    tray_icon_spec,
 )
 from linux_sidecar.theme import sync_gtk_theme
 
@@ -62,16 +61,14 @@ class SidecarTray:
         self.Gtk = Gtk
         self.IndicatorMod = IndicatorMod
         self.GLib = GLib
+        configure_app_identity(GLib, Gtk)
         self._theme_proxy = sync_gtk_theme(Gtk, GLib)
 
         self.indicator = IndicatorMod.Indicator.new(
             "linux_sidecar_tray",
-            ICON_NAME_INACTIVE,
+            tray_icon_spec(active=False),
             IndicatorMod.IndicatorCategory.APPLICATION_STATUS,
         )
-        icon_dir = assets_dir()
-        if icon_dir.is_dir() and hasattr(self.indicator, "set_icon_theme_path"):
-            self.indicator.set_icon_theme_path(str(icon_dir))
         self.indicator.set_status(IndicatorMod.IndicatorStatus.ACTIVE)
         self.indicator.set_title("Linux Sidecar")
 
@@ -263,13 +260,13 @@ class SidecarTray:
 
         active = st["virtual_active"]
         if active:
-            self.indicator.set_icon_full(ICON_NAME_ACTIVE, "Extended display active")
+            self.indicator.set_icon_full(tray_icon_spec(active=True), "Extended display active")
             self.item_header.set_label("Extended Display: Active")
             self.item_toggle.set_label("Turn Off Extended Display")
             res_info = f"{st['resolution']}@{st['refresh_rate']}Hz"
             self.item_host.set_label(f"Host ({st['host_name']}): {st['virtual_output']} ({res_info})")
         else:
-            self.indicator.set_icon_full(ICON_NAME_INACTIVE, "Extended display inactive")
+            self.indicator.set_icon_full(tray_icon_spec(active=False), "Extended display inactive")
             self.item_header.set_label("Extended Display: Inactive")
             self.item_toggle.set_label("Turn On Extended Display")
             self.item_host.set_label(f"Host ({st['host_name']} | {st['display_backend']}): Off")

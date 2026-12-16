@@ -163,12 +163,16 @@ write_launcher() {
         return 0
     fi
     mkdir -p "$(dirname "$dst")"
+    local py_pkg_src
+    py_pkg_src="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$pkg_src")"
     cat > "$dst" <<EOF
-#!/usr/bin/env sh
-set -eu
-PYTHONPATH="$pkg_src\${PYTHONPATH:+:\$PYTHONPATH}"
-export PYTHONPATH
-exec python3 -c "import sys; from linux_sidecar.cli import $module_entry; sys.exit($module_entry())" "\$@"
+#!/usr/bin/env python3
+import sys
+
+sys.path.insert(0, $py_pkg_src)
+from linux_sidecar.cli import $module_entry
+
+raise SystemExit($module_entry())
 EOF
     chmod 0755 "$dst"
 }
@@ -230,8 +234,13 @@ if [[ "$INSTALL_DESKTOP" == true || "$INSTALL_AUTOSTART" == true ]]; then
             fi
         fi
     done
-    if [[ "$DRY_RUN" == false ]] && command -v gtk-update-icon-cache >/dev/null 2>&1; then
-        gtk-update-icon-cache -q -t "$ICONS_DIR/hicolor" 2>/dev/null || true
+    if [[ "$DRY_RUN" == false ]]; then
+        if [[ ! -e "$ICONS_DIR/hicolor/index.theme" && -f /usr/share/icons/hicolor/index.theme ]]; then
+            cp /usr/share/icons/hicolor/index.theme "$ICONS_DIR/hicolor/index.theme" 2>/dev/null || true
+        fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -q -t "$ICONS_DIR/hicolor" 2>/dev/null || true
+        fi
     fi
 fi
 
@@ -240,6 +249,15 @@ if [[ "$INSTALL_DESKTOP" == true ]]; then
         "$REPO_ROOT/host/desktop/linux-sidecar.desktop.template" \
         "$APPLICATIONS_DIR/linux-sidecar.desktop" \
         "$TARGET_BIN"
+    if [[ "$DRY_RUN" == false ]]; then
+        if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database -q "$APPLICATIONS_DIR" 2>/dev/null || true
+        fi
+        DEFAULT_APPS_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+        if [[ "$APPLICATIONS_DIR" == "$DEFAULT_APPS_DIR" ]] && command -v kbuildsycoca6 >/dev/null 2>&1; then
+            kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+        fi
+    fi
 fi
 
 if [[ "$INSTALL_AUTOSTART" == true ]]; then

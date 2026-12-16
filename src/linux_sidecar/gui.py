@@ -29,7 +29,7 @@ from linux_sidecar.discover import (
     discover_lan_clients,
     find_sunshine_config_dir,
 )
-from linux_sidecar.icons import ICON_NAME_ACTIVE, icon_file_path
+from linux_sidecar.icons import ICON_NAME_ACTIVE, configure_app_identity, icon_file_path
 from linux_sidecar.theme import sync_gtk_theme
 
 RESOLUTION_PRESETS = ("1920x1080", "2560x1440", "2560x1600", "1920x1200", "1280x800", "1280x720")
@@ -69,6 +69,7 @@ class SidecarWindow:
             Gtk, GLib = _load_gtk()
         self.Gtk = Gtk
         self.GLib = GLib
+        configure_app_identity(GLib, Gtk)
         self._theme_proxy = sync_gtk_theme(Gtk, GLib)
 
         self.window = Gtk.Window(title="Linux Sidecar")
@@ -93,6 +94,28 @@ class SidecarWindow:
                 pass
         self.window.set_icon_name(ICON_NAME_ACTIVE)
 
+    def _build_header_icon(self) -> Any:
+        image_cls = getattr(self.Gtk, "Image", None)
+        if image_cls is None:
+            return None
+        svg_path = icon_file_path(active=True)
+        if svg_path.is_file():
+            try:
+                import gi
+
+                gi.require_version("GdkPixbuf", "2.0")
+                from gi.repository import GdkPixbuf
+
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(svg_path), 36, 36, True)
+                return image_cls.new_from_pixbuf(pixbuf)
+            except Exception:
+                pass
+        new_from_name = getattr(image_cls, "new_from_icon_name", None)
+        icon_size = getattr(getattr(self.Gtk, "IconSize", None), "DND", None)
+        if callable(new_from_name) and icon_size is not None:
+            return new_from_name(ICON_NAME_ACTIVE, icon_size)
+        return None
+
     def _build_ui(self) -> None:
         Gtk = self.Gtk
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -101,6 +124,10 @@ class SidecarWindow:
         # Header / Quick Actions
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         vbox.pack_start(header, False, False, 0)
+
+        header_icon = self._build_header_icon()
+        if header_icon is not None:
+            header.pack_start(header_icon, False, False, 0)
 
         title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.lbl_title = Gtk.Label()

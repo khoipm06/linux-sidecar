@@ -93,6 +93,17 @@ class _FakeIndicatorMod:
 
 
 class _FakeGLib:
+    prgname: str = ""
+    app_name: str = ""
+
+    @classmethod
+    def set_prgname(cls, name: str) -> None:
+        cls.prgname = name
+
+    @classmethod
+    def set_application_name(cls, name: str) -> None:
+        cls.app_name = name
+
     @staticmethod
     def timeout_add_seconds(_interval: int, _cb: object) -> int:
         return 1
@@ -137,8 +148,10 @@ class TrayTests(unittest.TestCase):
                         break
                     threading.Event().wait(0.01)
                 self.assertIn("connect from any device", tray.item_client.label)
-                self.assertEqual(tray.indicator.icon, "linux-sidecar-inactive")
-                self.assertTrue(tray.indicator.icon_theme_path.endswith("assets"))
+                self.assertTrue(tray.indicator.icon.endswith("linux-sidecar-inactive.svg"))
+                self.assertEqual(tray.indicator.icon_theme_path, "")
+                self.assertEqual(_FakeGLib.prgname, "linux-sidecar")
+                self.assertEqual(_FakeGLib.app_name, "Linux Sidecar")
 
                 tray._on_toggle_clicked(None)
                 for _ in range(100):
