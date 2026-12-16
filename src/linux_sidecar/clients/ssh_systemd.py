@@ -134,7 +134,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 ssh_cmd,
                 capture_output=True,
                 text=True,
-                timeout=timeout + 10,
+                timeout=timeout + 15,
             )
         except subprocess.TimeoutExpired:
             return False, f"SSH command timed out connecting to {str_field(self.config, 'client_host')}."
@@ -182,7 +182,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 ssh_cmd,
                 capture_output=True,
                 text=True,
-                timeout=timeout + 10,
+                timeout=timeout + 15,
             )
         except subprocess.TimeoutExpired:
             return False, f"SSH command timed out connecting to {host}."

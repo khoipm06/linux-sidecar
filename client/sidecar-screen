@@ -437,29 +437,37 @@ def _screen_on_unlocked(cfg: ClientConfig) -> int:
     if drm_dir is not None:
         status_path = drm_dir / "status"
         cur_status = _read_text(status_path)
+        did_detect = False
         if cur_status != "connected" or saved_connector_file.exists():
             if _write_text(status_path, "detect\n"):
-                if cfg.wait_for_connect:
-                    _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
+                did_detect = True
                 try:
                     saved_connector_file.unlink(missing_ok=True)
                 except OSError:
                     pass
 
         enabled_path = drm_dir / "enabled"
+        if cfg.wait_for_connect:
+            if enabled_path.is_file():
+                if did_detect and _read_text(enabled_path) != "enabled":
+                    # Avoid probing status while kernel output_poll_execute acquires
+                    # mode_config.mutex; wait directly for the CRTC commit first.
+                    _wait_for_value(enabled_path, "enabled", attempts=18, interval=0.1)
+                if _read_text(enabled_path) != "enabled" and _read_text(status_path) == "connected":
+                    # If output_poll_execute lost its mutex_trylock during status_store and
+                    # deferred hotplug polling, space off -> detect so the off worker completes
+                    # before the reprobe triggers a fresh hotplug commit.
+                    for _ in range(3):
+                        _write_text(status_path, "off\n")
+                        time.sleep(1.0)
+                        if _write_text(status_path, "detect\n"):
+                            if _wait_for_value(enabled_path, "enabled", attempts=22, interval=0.1):
+                                break
+            elif did_detect:
+                _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
+
         if enabled_path.is_file() and _read_text(enabled_path) != "enabled":
-            if cfg.wait_for_connect and _read_text(status_path) == "connected":
-                # Wait briefly for an in-flight kernel hotplug modeset; if the GPU was
-                # runtime-suspended during the first detect, DRM polling was disabled and
-                # missed the transition. Pulsing off -> detect while awake triggers an
-                # immediate output_poll_execute and fbdev CRTC commit.
-                if not _wait_for_value(enabled_path, "enabled", attempts=15, interval=0.1):
-                    _write_text(status_path, "off\n")
-                    if _write_text(status_path, "detect\n"):
-                        _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
-                        _wait_for_value(enabled_path, "enabled", attempts=30, interval=0.1)
-            if _read_text(enabled_path) != "enabled":
-                cycle_fb_blank(cfg)
+            cycle_fb_blank(cfg)
 
     bl_dir = find_backlight(cfg)
     if bl_dir is not None:
