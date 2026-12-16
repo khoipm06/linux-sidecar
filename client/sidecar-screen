@@ -419,6 +419,15 @@ def _restore_backlight_unlocked(cfg: ClientConfig, bl_dir: pathlib.Path) -> None
         _write_text(brightness_path, f"{target_b}\n")
 
 
+def _wait_for_value(path: pathlib.Path, expected: str, attempts: int, interval: float) -> bool:
+    for _ in range(attempts):
+        if _read_text(path) == expected:
+            return True
+        if interval > 0:
+            time.sleep(interval)
+    return _read_text(path) == expected
+
+
 def _screen_on_unlocked(cfg: ClientConfig) -> int:
     if cfg.screen_off_mode == "none":
         return 0
@@ -431,10 +440,7 @@ def _screen_on_unlocked(cfg: ClientConfig) -> int:
         if cur_status != "connected" or saved_connector_file.exists():
             if _write_text(status_path, "detect\n"):
                 if cfg.wait_for_connect:
-                    for _ in range(20):
-                        if _read_text(status_path) == "connected":
-                            break
-                        time.sleep(0.1)
+                    _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
                 try:
                     saved_connector_file.unlink(missing_ok=True)
                 except OSError:
@@ -442,7 +448,18 @@ def _screen_on_unlocked(cfg: ClientConfig) -> int:
 
         enabled_path = drm_dir / "enabled"
         if enabled_path.is_file() and _read_text(enabled_path) != "enabled":
-            cycle_fb_blank(cfg)
+            if cfg.wait_for_connect and _read_text(status_path) == "connected":
+                # Wait briefly for an in-flight kernel hotplug modeset; if the GPU was
+                # runtime-suspended during the first detect, DRM polling was disabled and
+                # missed the transition. Pulsing off -> detect while awake triggers an
+                # immediate output_poll_execute and fbdev CRTC commit.
+                if not _wait_for_value(enabled_path, "enabled", attempts=15, interval=0.1):
+                    _write_text(status_path, "off\n")
+                    if _write_text(status_path, "detect\n"):
+                        _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
+                        _wait_for_value(enabled_path, "enabled", attempts=30, interval=0.1)
+            if _read_text(enabled_path) != "enabled":
+                cycle_fb_blank(cfg)
 
     bl_dir = find_backlight(cfg)
     if bl_dir is not None:

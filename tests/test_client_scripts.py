@@ -218,6 +218,57 @@ class ClientScreenTests(unittest.TestCase):
             self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "4")
             self.assertTrue(mod.is_screen_off(cfg))
 
+    def test_screen_on_reprobe_pulse_recovers_missed_hotplug_after_runtime_suspend(self) -> None:
+        mod = _load_sidecar_screen_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            paths = self._create_fake_sysfs(root, with_enabled=True, with_fb0=True)
+            cfg = mod.ClientConfig(
+                sysfs_root=paths["sysfs"],
+                state_dir=paths["state"],
+                screen_off_mode="drm",
+                wait_for_connect=True,
+                restore_getty=False,
+                tty_device="/dev/null",
+                fb_blank_delay=0.0,
+            )
+            (paths["drm"] / "status").write_text("disconnected\n", encoding="utf-8")
+            (paths["drm"] / "enabled").write_text("disabled\n", encoding="utf-8")
+            (paths["bl"] / "bl_power").write_text("4\n", encoding="utf-8")
+
+            writes: list[tuple[str, str]] = []
+            orig_write = mod._write_text
+            detect_count = 0
+
+            def sim_kernel_write(path: pathlib.Path, content: str) -> bool:
+                nonlocal detect_count
+                val = content.strip()
+                writes.append((path.name, val))
+                ok = orig_write(path, content)
+                if path == paths["drm"] / "status":
+                    if val == "detect":
+                        detect_count += 1
+                        (paths["drm"] / "status").write_text("connected\n", encoding="utf-8")
+                        if detect_count >= 2:
+                            # Second detect (while GPU is awake) triggers hotplug modeset.
+                            (paths["drm"] / "enabled").write_text("enabled\n", encoding="utf-8")
+                    elif val == "off":
+                        (paths["drm"] / "status").write_text("disconnected\n", encoding="utf-8")
+                return ok
+
+            with (
+                patch.object(mod, "_write_text", side_effect=sim_kernel_write),
+                patch.object(mod.time, "sleep", return_value=None),
+            ):
+                rc = mod.screen_on(cfg)
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(mod.is_screen_off(cfg))
+            self.assertEqual(
+                writes[:4],
+                [("status", "detect"), ("status", "off"), ("status", "detect"), ("bl_power", "0")],
+            )
+
     def test_status_and_config_file_loading(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
