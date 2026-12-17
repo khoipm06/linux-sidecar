@@ -24,6 +24,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "refresh_rate": 60,
     "scale": 1.0,
     "position": "right",
+    "virtual_x": None,
+    "virtual_y": None,
     "virtual_monitor_id": "1",
     "virtual_output_name": "",
     "virtual_unit_name": "krfb-virtualmonitor.service",
@@ -45,6 +47,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "client_stop_cmd": "",
     "client_status_cmd": "",
     "disable_client_input": False,
+    "disable_client_panel_on_stop": True,
     "poll_interval_sec": 30,
 }
 
@@ -184,6 +187,16 @@ def validate_config(cfg: dict[str, Any], require_client: bool = False) -> list[s
 
     if not isinstance(cfg.get("disable_client_input", False), bool):
         errors.append("disable_client_input must be a boolean (true or false).")
+
+    if not isinstance(cfg.get("disable_client_panel_on_stop", True), bool):
+        errors.append("disable_client_panel_on_stop must be a boolean (true or false).")
+
+    for coord_key in ("virtual_x", "virtual_y"):
+        raw_coord = cfg.get(coord_key)
+        if raw_coord is not None:
+            err = _validate_int_field(cfg, coord_key, -16384, 16384)
+            if err:
+                errors.append(err)
 
     res = str_field(cfg, "resolution")
     if not RESOLUTION_RE.match(res):

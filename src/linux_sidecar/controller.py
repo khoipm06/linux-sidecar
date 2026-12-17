@@ -285,13 +285,22 @@ class SidecarController:
             print(msg, file=sys.stdout if ok else sys.stderr)
         return ok, msg
 
-    def set_position(self, position: str) -> tuple[bool, str]:
+    def set_layout(
+        self,
+        position: str,
+        virtual_x: int | None = None,
+        virtual_y: int | None = None,
+    ) -> tuple[bool, str]:
         pos = str(position).strip().lower()
         if pos not in VALID_POSITIONS:
             return False, f"Invalid display position '{position}'."
+        if (virtual_x is None) != (virtual_y is None):
+            return False, "virtual_x and virtual_y must both be set or both omitted."
         with self._lifecycle_lock():
             cfg = self.reload_config().copy()
             cfg["position"] = pos
+            cfg["virtual_x"] = virtual_x
+            cfg["virtual_y"] = virtual_y
             errors = validate_config(cfg, require_client=False)
             if errors:
                 return False, "; ".join(errors)
@@ -309,9 +318,9 @@ class SidecarController:
                     if o.name != backend.virtual_output_name() and not o.enabled
                 ]
                 if not backend.arrange(previously_disabled):
-                    return False, f"Saved layout '{pos}', but failed to rearrange active displays."
-                return True, f"Display layout moved to {pos}."
-            return True, f"Display layout set to {pos}."
+                    return False, "Saved display layout, but failed to rearrange active displays."
+                return True, "Display layout applied."
+            return True, "Display layout saved."
 
     def hook_start(
         self,
@@ -455,6 +464,9 @@ class SidecarController:
             "actual_pos": list(actual_pos) if actual_pos is not None else None,
             "refresh_rate": int(cfg.get("refresh_rate", 60)),
             "position": str_field(cfg, "position", "right"),
+            "virtual_x": cfg.get("virtual_x"),
+            "virtual_y": cfg.get("virtual_y"),
+            "disable_client_panel_on_stop": bool(cfg.get("disable_client_panel_on_stop", True)),
             "physical_displays": physical_displays,
             "client_mode": client_info["mode"],
             "client_name": client_info["client_name"],

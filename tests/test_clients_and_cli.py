@@ -488,6 +488,30 @@ exit 0
             self.assertIn("/usr/local/bin/sidecar-screen status", logged)
             self.assertNotIn("moonlight.service", logged)
 
+            # Default disable_client_panel_on_stop=True invokes sidecar-screen off on stop.
+            from linux_sidecar.clients.ssh_systemd import SshSystemdClientAdapter
+
+            log_file.write_text("", encoding="utf-8")
+            with patch.dict(os.environ, env):
+                ok_def, _ = SshSystemdClientAdapter({
+                    "client_host": "192.0.2.10",
+                    "client_user": "alice",
+                    "use_sudo": True,
+                    "disable_client_panel_on_stop": True,
+                }).stop()
+                self.assertTrue(ok_def)
+                ok_keep, _ = SshSystemdClientAdapter({
+                    "client_host": "192.0.2.10",
+                    "client_user": "alice",
+                    "use_sudo": True,
+                    "disable_client_panel_on_stop": False,
+                }).stop()
+                self.assertTrue(ok_keep)
+            stop_lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(stop_lines), 2)
+            self.assertIn("sidecar-screen off", stop_lines[0])
+            self.assertIn("sidecar-screen keep-next-stop", stop_lines[1])
+
 
 if __name__ == "__main__":
     unittest.main()

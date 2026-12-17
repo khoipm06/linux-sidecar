@@ -11,7 +11,7 @@ from dataclasses import replace
 
 from linux_sidecar.backends.base import DisplayBackend
 from linux_sidecar.config import str_field
-from linux_sidecar.layout import DisplayOutput, compute_layout
+from linux_sidecar.layout import DisplayOutput, compute_layout, config_virtual_offset
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -212,6 +212,7 @@ class KdeWaylandBackend(DisplayBackend):
                 position=str_field(self.config, "position", "right"),
                 disabled_names=disabled_names,
                 fallback_resolution=str_field(self.config, "resolution", "1920x1080"),
+                virtual_offset=config_virtual_offset(self.config),
             )
             args: list[str] = []
             for name in re_enable_names:

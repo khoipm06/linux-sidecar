@@ -9,7 +9,7 @@ import time
 
 from linux_sidecar.backends.base import DisplayBackend
 from linux_sidecar.config import parse_resolution, str_field
-from linux_sidecar.layout import DisplayOutput, compute_layout
+from linux_sidecar.layout import DisplayOutput, compute_layout, config_virtual_offset
 
 
 def _hypr_rotation(transform: int) -> int:
@@ -143,6 +143,7 @@ class HyprlandBackend(DisplayBackend):
                 position=str_field(self.config, "position", "right"),
                 disabled_names=disabled_names,
                 fallback_resolution=res_str,
+                virtual_offset=config_virtual_offset(self.config),
             )
 
             by_name = {o.name: o for o in outputs}

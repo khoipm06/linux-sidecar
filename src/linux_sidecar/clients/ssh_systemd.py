@@ -157,10 +157,15 @@ class SshSystemdClientAdapter(ClientAdapter):
         service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
         prefix = "sudo -n " if self.config.get("use_sudo", True) else ""
         q_svc = shlex.quote(service)
+        err_ignore = (
+            "Qt Warning: Could not set cursor|Detected locale|"
+            "No translation available|Unable to detect Wayland"
+        )
         err_regex = (
             "invalid ELF header|error while loading shared libraries|"
             "Failed to connect|Connection refused|timed out|No connected display|"
-            "Could not|Permission denied|EGL.*fail|KMS.*fail"
+            "Could not (open|create|initialize|find|connect|load)|"
+            "Permission denied|EGL.*fail|KMS.*fail"
         )
         start_script = (
             f"{prefix}systemctl start {q_svc} || exit $?; "
@@ -180,7 +185,7 @@ class SshSystemdClientAdapter(ClientAdapter):
             'else '
             f'jlog=$(journalctl -u {q_svc} --no-pager -n 20 2>/dev/null || true); '
             'fi; '
-            f'jerr=$(printf "%s\\n" "$jlog" | grep -iE "{err_regex}" | tail -n 1 '
+            f'jerr=$(printf "%s\\n" "$jlog" | grep -ivE "{err_ignore}" | grep -iE "{err_regex}" | tail -n 1 '
             '| sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
             'fi; '
             'if [ -n "$jerr" ]; then printf "%s\\n" "$jerr" >&2; '
@@ -219,9 +224,47 @@ class SshSystemdClientAdapter(ClientAdapter):
         host = str_field(self.config, "client_host")
         if not host:
             return True, ""
-        ok, err = self._run_service_action("stop")
-        if ok:
-            return True, f"Stopped {str_field(self.config, 'client_service', 'moonlight.service')} on {host}."
+        service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
+        prefix = "sudo -n " if self.config.get("use_sudo", True) else ""
+        q_svc = shlex.quote(service)
+        disable_panel = bool(self.config.get("disable_client_panel_on_stop", True))
+
+        if disable_panel:
+            stop_script = (
+                f"{prefix}systemctl stop {q_svc} || exit $?; "
+                "if [ -x /usr/local/bin/sidecar-screen ]; then "
+                f"{prefix}/usr/local/bin/sidecar-screen off >/dev/null 2>&1 || true; "
+                "fi"
+            )
+        else:
+            stop_script = (
+                "keep_ok=0; "
+                "if [ -x /usr/local/bin/sidecar-screen ]; then "
+                f"{prefix}/usr/local/bin/sidecar-screen keep-next-stop >/dev/null 2>&1 && keep_ok=1; "
+                "fi; "
+                f"{prefix}systemctl stop {q_svc} || exit $?; "
+                'if [ "$keep_ok" -eq 0 ] && [ -x /usr/local/bin/sidecar-screen ]; then '
+                f"{prefix}/usr/local/bin/sidecar-screen on >/dev/null 2>&1 || true; "
+                "fi"
+            )
+
+        timeout = int(self.config.get("ssh_timeout_sec", 3))
+        ssh_cmd = build_ssh_base_cmd(self.config) + [f"sh -c {shlex.quote(stop_script)}"]
+        try:
+            res = subprocess.run(
+                ssh_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 15,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"remote stop failed: SSH command timed out connecting to {host}."
+        except OSError as exc:
+            return False, f"remote stop failed: Failed to execute ssh: {exc}"
+
+        if res.returncode == 0:
+            return True, f"Stopped {service} on {host}."
+        err = res.stderr.strip() or f"ssh exited with status {res.returncode}"
         return False, f"remote stop failed: {err}"
 
     def panel_action(self, action: str) -> tuple[bool, str]:
@@ -331,10 +374,15 @@ class SshSystemdClientAdapter(ClientAdapter):
             )
 
             q_svc = shlex.quote(service)
+            err_ignore = (
+                "Qt Warning: Could not set cursor|Detected locale|"
+                "No translation available|Unable to detect Wayland"
+            )
             err_regex = (
                 "invalid ELF header|error while loading shared libraries|"
                 "Failed to connect|Connection refused|timed out|No connected display|"
-                "Could not|Permission denied|EGL.*fail|KMS.*fail"
+                "Could not (open|create|initialize|find|connect|load)|"
+                "Permission denied|EGL.*fail|KMS.*fail"
             )
             sudo_check = (
                 f'if sudo -n systemctl is-active {q_svc} >/dev/null 2>&1 || '
@@ -364,7 +412,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'grep -qE "Decoded frame|EGLRenderer|KMSDRM|Received first audio packet"; then '
                 'ml_stream=1; fi; '
                 'ml_err=$(printf "%s\\n" "$jlog" | '
-                f'grep -iE "{err_regex}" | '
+                f'grep -ivE "{err_ignore}" | grep -iE "{err_regex}" | '
                 'tail -n 1 | sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
                 'fi; '
                 'if [ "$svc" = "failed" ] && [ -z "$ml_err" ]; then '

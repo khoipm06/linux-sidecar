@@ -508,6 +508,11 @@ def _screen_on_unlocked(cfg: ClientConfig, prepare_stream: bool = False) -> int:
         return 0
 
     stream_phase = "pre_stream" if prepare_stream else _get_stream_phase(cfg)
+    if stream_phase == "pre_stream":
+        try:
+            (cfg.state_dir / "keep_panel_once").unlink(missing_ok=True)
+        except OSError:
+            pass
     if stream_phase == "pre_stream" and cfg.stream_stop_panel == "restore":
         try:
             cfg.state_dir.mkdir(parents=True, exist_ok=True)
@@ -657,9 +662,20 @@ def _screen_off_unlocked(cfg: ClientConfig, restore_tty: bool = False) -> int:
         except OSError:
             pass
 
+        keep_once_file = cfg.state_dir / "keep_panel_once"
+        keep_once = keep_once_file.is_file()
+        try:
+            keep_once_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
         service_result = os.environ.get("SERVICE_RESULT", "").strip()
         if service_result and service_result != "success":
             # Stream crashed or failed to start: restore the TTY console and keep the panel on.
+            if cfg.screen_off_mode != "none" and is_screen_off(cfg):
+                _screen_on_unlocked(cfg, prepare_stream=False)
+            return 0
+        if keep_once:
             if cfg.screen_off_mode != "none" and is_screen_off(cfg):
                 _screen_on_unlocked(cfg, prepare_stream=False)
             return 0
@@ -707,6 +723,16 @@ def screen_on(cfg: ClientConfig, prepare_stream: bool = False) -> int:
 def screen_off(cfg: ClientConfig, restore_tty: bool = False) -> int:
     with _screen_lock(cfg.state_dir):
         return _screen_off_unlocked(cfg, restore_tty=restore_tty)
+
+
+def mark_keep_next_stop(cfg: ClientConfig) -> int:
+    with _screen_lock(cfg.state_dir):
+        try:
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "keep_panel_once").write_text("1\n", encoding="utf-8")
+        except OSError:
+            return 1
+        return 0
 
 
 def toggle_screen(cfg: ClientConfig) -> str:
@@ -1043,6 +1069,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("toggle", help="Toggle the local display panel between off and on.")
     sub.add_parser("status", help="Print local display power state.")
+    sub.add_parser(
+        "keep-next-stop",
+        help="Skip powering off the local display panel on the next moonlight.service ExecStopPost.",
+    )
     watch_p = sub.add_parser("watch", help="Watch keyboard input devices for the toggle shortcut.")
     watch_p.add_argument(
         "--once",
@@ -1065,6 +1095,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         print(format_status(cfg))
         return 0
+    if args.command == "keep-next-stop":
+        return mark_keep_next_stop(cfg)
     if args.command == "watch":
         return watch_loop(cfg, once=args.once)
     return 1

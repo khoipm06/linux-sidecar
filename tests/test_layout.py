@@ -11,7 +11,12 @@ from linux_sidecar.config import (
     normalize_config,
     validate_config,
 )
-from linux_sidecar.layout import DisplayOutput, compute_layout
+from linux_sidecar.layout import (
+    DisplayOutput,
+    compute_layout,
+    infer_position_from_offset,
+    snap_virtual_position,
+)
 
 
 class LayoutMathTests(unittest.TestCase):
@@ -85,6 +90,30 @@ class LayoutMathTests(unittest.TestCase):
         plan = compute_layout(outputs, "Virtual-1", position="right")
         self.assertEqual(plan.physical_priorities, {"eDP-1": 1, "HDMI-A-1": 2})
         self.assertEqual(plan.virtual_priority, 3)
+
+    def test_snap_virtual_position_and_custom_offset_no_overlap(self) -> None:
+        # Multi-monitor asymmetric layout (small left display + large primary right display).
+        outputs = [
+            DisplayOutput(name="HDMI-A-1", x=0, y=0, width=1360, height=768, priority=2),
+            DisplayOutput(name="eDP-1", x=1360, y=0, width=2560, height=1600, priority=1),
+            DisplayOutput(name="Virtual-1", x=0, y=0, width=1920, height=1080, priority=3),
+        ]
+        # Preset 'above' with 2+ displays centers cleanly over primary eDP-1 (x=1360..3920).
+        plan_above = compute_layout(outputs, "Virtual-1", position="above")
+        self.assertEqual(plan_above.virtual_position, (1680, 0))
+        self.assertEqual(plan_above.physical_positions, {"HDMI-A-1": (0, 1080), "eDP-1": (1360, 1080)})
+
+        # Dragging onto an overlapping interior point snaps flush without overlapping either monitor.
+        phys_rects = [(0, 0, 1360, 768), (1360, 0, 2560, 1600)]
+        sx, sy = snap_virtual_position(1400, -900, 1920, 1080, phys_rects)
+        self.assertEqual((sx, sy), (1360, -1080))
+        self.assertEqual(infer_position_from_offset(sx, sy, 1920, 1080, phys_rects), "above")
+
+        custom_plan = compute_layout(
+            outputs, "Virtual-1", position="above", virtual_offset=(sx, sy)
+        )
+        self.assertEqual(custom_plan.virtual_position, (1360, 0))
+        self.assertEqual(custom_plan.physical_positions, {"HDMI-A-1": (0, 1080), "eDP-1": (1360, 1080)})
 
 
 class ConfigValidationTests(unittest.TestCase):

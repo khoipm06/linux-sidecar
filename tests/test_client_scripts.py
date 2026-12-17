@@ -548,6 +548,34 @@ class ClientScreenTests(unittest.TestCase):
             self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "connected")
             self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "0")
 
+    def test_keep_next_stop_skips_drm_off_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._create_fake_sysfs(pathlib.Path(tmp), with_enabled=True, with_fb0=True)
+            res_mark = self._run_screen(["keep-next-stop"], paths)
+            self.assertEqual(res_mark.returncode, 0, res_mark.stderr)
+            self.assertTrue((paths["state"] / "keep_panel_once").is_file())
+
+            # ExecStopPost with SERVICE_RESULT=success honors keep_panel_once and leaves panel ON.
+            res_stop1 = self._run_screen(
+                ["off", "--restore-tty"],
+                paths,
+                {"SERVICE_RESULT": "success", "STREAM_STOP_PANEL": "off"},
+            )
+            self.assertEqual(res_stop1.returncode, 0, res_stop1.stderr)
+            self.assertFalse((paths["state"] / "keep_panel_once").exists())
+            self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "connected")
+            self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "0")
+
+            # Subsequent normal stop powers off DRM and backlight as configured.
+            res_stop2 = self._run_screen(
+                ["off", "--restore-tty"],
+                paths,
+                {"SERVICE_RESULT": "success", "STREAM_STOP_PANEL": "off"},
+            )
+            self.assertEqual(res_stop2.returncode, 0, res_stop2.stderr)
+            self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "off")
+            self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "4")
+
 
 if __name__ == "__main__":
     unittest.main()
