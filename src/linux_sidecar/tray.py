@@ -10,7 +10,7 @@ import sys
 import threading
 from typing import Any
 
-from linux_sidecar.config import save_config, validate_config
+from linux_sidecar.config import VALID_POSITIONS, save_config, validate_config
 from linux_sidecar.controller import SidecarController
 from linux_sidecar.icons import (
     configure_app_identity,
@@ -18,6 +18,86 @@ from linux_sidecar.icons import (
     tray_icon_spec,
 )
 from linux_sidecar.theme import sync_gtk_theme
+
+MAX_TRAY_LABEL = 36
+
+_LAYOUT_CHOICES: tuple[tuple[str, str], ...] = (
+    ("left", "Left"),
+    ("right", "Right"),
+    ("above", "Above"),
+    ("below", "Below"),
+)
+_LAYOUT_LABELS: dict[str, str] = dict(_LAYOUT_CHOICES)
+
+
+def truncate_tray_label(text: str, max_len: int = MAX_TRAY_LABEL) -> str:
+    """Collapse whitespace and enforce a hard width bound for DBusMenu tray labels."""
+    clean = " ".join(str(text or "").split())
+    if max_len < 2 or len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1].rstrip(" .,:;-|") + "…"
+
+
+def _escape_dbusmenu_label(text: str) -> str:
+    """Double underscores so DBusMenu/Qt does not strip them as mnemonics."""
+    return text.replace("_", "__")
+
+
+def _format_host_tray_label(st: dict[str, Any]) -> str:
+    res = str(st.get("resolution") or "1920x1080")
+    hz = st.get("refresh_rate", 60)
+    if st.get("virtual_active"):
+        if st.get("capture_mismatch"):
+            return truncate_tray_label("Capture Mismatch · Check Dashboard")
+        vout = truncate_tray_label(str(st.get("virtual_output") or "Virtual-1"), 12)
+        return truncate_tray_label(f"{vout} · {res} @ {hz} Hz")
+    return truncate_tray_label(f"Display: {res} @ {hz} Hz")
+
+
+def _format_client_tray_label(st: dict[str, Any]) -> str:
+    mode = str(st.get("client_mode") or "manual")
+    if mode == "manual":
+        return "Client: Manual (Moonlight)"
+
+    raw_name = str(st.get("client_name") or "Client")
+    name = truncate_tray_label(raw_name, 14)
+
+    if mode == "command":
+        svc = str(st.get("service_state") or "unknown").lower()
+        if "fail" in svc or "err" in svc:
+            state = "Failed"
+        elif svc.startswith("active") or "run" in svc:
+            state = "Running"
+        elif svc in ("inactive", "stopped", "dead"):
+            state = "Stopped"
+        else:
+            state = truncate_tray_label(svc, 16)
+        return truncate_tray_label(f"{name}: {state}")
+
+    if not st.get("client_host"):
+        return "Client: Not configured"
+    if not st.get("client_online"):
+        return truncate_tray_label(f"{name}: Offline")
+    if st.get("target_mismatch"):
+        return truncate_tray_label(f"{name}: Wrong Host")
+
+    raw_svc = str(st.get("raw_service_state") or "").lower()
+    svc_text = str(st.get("service_state") or "").lower()
+    ml_err = str(st.get("moonlight_error") or "").strip()
+
+    if st.get("client_service_failed") or raw_svc == "failed" or svc_text.startswith("failed"):
+        return truncate_tray_label(f"{name}: Stream Failed")
+    if st.get("moonlight_streaming"):
+        return truncate_tray_label(f"{name}: Streaming")
+    if raw_svc == "active" or svc_text.startswith("active"):
+        if ml_err or "disconnected" in svc_text or "error" in svc_text:
+            return truncate_tray_label(f"{name}: Disconnected")
+        return truncate_tray_label(f"{name}: Active")
+    if raw_svc == "activating" or svc_text.startswith("activating"):
+        return truncate_tray_label(f"{name}: Starting…")
+    if raw_svc in ("inactive", "dead", "stopped", "") or svc_text in ("inactive", "dead", "stopped"):
+        return truncate_tray_label(f"{name}: Standby")
+    return truncate_tray_label(f"{name}: {raw_svc.capitalize()}")
 
 
 def _load_tray_modules():
@@ -74,10 +154,15 @@ class SidecarTray:
 
         self.is_busy = False
         self.is_refreshing = False
+        self._syncing_layout = False
+        self._current_position: str = str(self.controller.config.get("position", "right"))
+        if self._current_position not in VALID_POSITIONS:
+            self._current_position = "right"
         self._panel_action = "toggle"
         self._window: Any = None
         self._poll_timer_id: int | None = None
         self._poll_interval: int = self._parse_poll_interval(self.controller.config)
+        self.layout_items: dict[str, Any] = {}
         self.build_menu()
         self.refresh_status(send_notification=False)
 
@@ -117,59 +202,153 @@ class SidecarTray:
             print("linux-sidecar tray is already running.")
             sys.exit(0)
 
+    def _make_menu_item(self, text: str, *, sensitive: bool = True) -> Any:
+        item = self.Gtk.MenuItem(label="")
+        if hasattr(item, "set_use_underline"):
+            item.set_use_underline(True)
+        self._set_item_label(item, text)
+        item.set_sensitive(sensitive)
+        return item
+
+    @staticmethod
+    def _set_item_label(item: Any, text: str) -> None:
+        bounded = truncate_tray_label(text)
+        wire_text = _escape_dbusmenu_label(bounded) if hasattr(item, "set_use_underline") else bounded
+        item.set_label(wire_text)
+
+    @staticmethod
+    def _set_item_visible(item: Any, visible: bool) -> None:
+        if hasattr(item, "set_visible"):
+            item.set_visible(visible)
+
+    def _build_layout_submenu(self) -> Any:
+        submenu = self.Gtk.Menu()
+        self.layout_items = {}
+        radio_cls = getattr(self.Gtk, "RadioMenuItem", None)
+        check_cls = getattr(self.Gtk, "CheckMenuItem", None)
+        group: list[Any] = []
+
+        for pos_id, label in _LAYOUT_CHOICES:
+            if radio_cls is not None and hasattr(radio_cls, "new_with_label"):
+                item = radio_cls.new_with_label(group, label)
+                group = item.get_group()
+            elif check_cls is not None:
+                item = check_cls(label=label)
+            else:
+                item = self.Gtk.MenuItem(label=label)
+            if hasattr(item, "set_active"):
+                item.set_active(pos_id == self._current_position)
+            sig = "toggled" if hasattr(item, "set_active") else "activate"
+            item.connect(sig, self._on_layout_selected, pos_id)
+            submenu.append(item)
+            self.layout_items[pos_id] = item
+        if hasattr(submenu, "show_all"):
+            submenu.show_all()
+        return submenu
+
+    def _sync_layout_menu(self, position: str) -> None:
+        pos = position if position in VALID_POSITIONS else "right"
+        self._current_position = pos
+        self._set_item_label(self.item_layout, f"Layout: {_LAYOUT_LABELS[pos]}")
+        self._syncing_layout = True
+        try:
+            for pos_id, item in self.layout_items.items():
+                if hasattr(item, "set_active"):
+                    item.set_active(pos_id == pos)
+        finally:
+            self._syncing_layout = False
+
     def build_menu(self) -> None:
         menu = self.Gtk.Menu()
 
-        self.item_header = self.Gtk.MenuItem(label="Linux Sidecar")
-        self.item_header.set_sensitive(False)
+        # Section 1: Primary display toggle
+        self.item_header = self._make_menu_item("Extended Display: Checking…", sensitive=False)
         menu.append(self.item_header)
-        menu.append(self.Gtk.SeparatorMenuItem())
 
-        self.item_toggle = self.Gtk.MenuItem(label="Toggle Extended Display")
+        self.item_toggle = self._make_menu_item("Turn On Extended Display")
         self.item_toggle.connect("activate", self._on_toggle_clicked)
         menu.append(self.item_toggle)
         menu.append(self.Gtk.SeparatorMenuItem())
 
-        self.item_host = self.Gtk.MenuItem(label="Host: checking...")
-        self.item_host.set_sensitive(False)
+        # Section 2: Display summary & quick layout picker
+        self.item_host = self._make_menu_item("Display: Checking…", sensitive=False)
         menu.append(self.item_host)
 
-        self.item_client = self.Gtk.MenuItem(label="Client: checking...")
-        self.item_client.set_sensitive(False)
+        self.item_layout = self._make_menu_item(
+            f"Layout: {_LAYOUT_LABELS.get(self._current_position, 'Right')}"
+        )
+        self.layout_submenu = self._build_layout_submenu()
+        if hasattr(self.item_layout, "set_submenu"):
+            self.item_layout.set_submenu(self.layout_submenu)
+        menu.append(self.item_layout)
+        menu.append(self.Gtk.SeparatorMenuItem())
+
+        # Section 3: Client status & panel power
+        self.item_client = self._make_menu_item("Client: Checking…", sensitive=False)
         menu.append(self.item_client)
 
-        self.item_panel_toggle = self.Gtk.MenuItem(label="Client Panel (DRM): Toggle")
-        self.item_panel_toggle.set_sensitive(False)
+        self.item_panel_toggle = self._make_menu_item("Client Panel: Toggle", sensitive=False)
         self.item_panel_toggle.connect("activate", self._on_panel_toggle_clicked)
         menu.append(self.item_panel_toggle)
         menu.append(self.Gtk.SeparatorMenuItem())
 
-        self.item_refresh = self.Gtk.MenuItem(label="Refresh Status")
+        # Section 4: Tools
+        self.item_refresh = self._make_menu_item("Refresh Status")
         self.item_refresh.connect("activate", lambda _w: self.refresh_status(send_notification=True))
         menu.append(self.item_refresh)
 
-        self.item_gui = self.Gtk.MenuItem(label="Open Dashboard & Settings...")
+        self.item_gui = self._make_menu_item("Open Dashboard…")
         self.item_gui.connect("activate", self._on_gui_clicked)
         menu.append(self.item_gui)
 
-        self.item_config = self.Gtk.MenuItem(label="Open Config File")
+        self.item_config = self._make_menu_item("Open Config File")
         self.item_config.connect("activate", self._on_config_clicked)
         menu.append(self.item_config)
         menu.append(self.Gtk.SeparatorMenuItem())
 
-        self.item_quit = self.Gtk.MenuItem(label="Quit")
+        # Section 5: Quit
+        self.item_quit = self._make_menu_item("Quit")
         self.item_quit.connect("activate", lambda _w: self.Gtk.main_quit())
         menu.append(self.item_quit)
 
         menu.show_all()
         self.indicator.set_menu(menu)
 
+    def _on_layout_selected(self, item: Any, pos: str) -> None:
+        if self._syncing_layout or self.is_busy:
+            return
+        if hasattr(item, "get_active") and not item.get_active():
+            return
+        if pos == self._current_position:
+            return
+        self.is_busy = True
+        self._set_item_label(self.item_layout, f"Layout: {_LAYOUT_LABELS.get(pos, pos)}…")
+
+        def worker() -> None:
+            try:
+                with self._config_lock:
+                    success, msg = self.controller.set_position(pos)
+            except Exception as exc:
+                success = False
+                msg = str(exc) or "Unexpected error updating display layout."
+            finally:
+                self.GLib.idle_add(self._after_toggle)
+
+            self.controller.notify(
+                "Linux Sidecar: Layout" if success else "Linux Sidecar: Layout Error",
+                msg,
+                icon=notification_icon(active=True) if success else "dialog-error",
+                urgency="normal" if success else "critical",
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _on_toggle_clicked(self, _widget: Any) -> None:
         if self.is_busy:
             return
         self.is_busy = True
 
-        self.item_toggle.set_label("Updating extended display...")
+        self._set_item_label(self.item_toggle, "Updating Extended Display…")
         self.indicator.set_icon_full("network-transmit-receive", "Updating extended display")
 
         def worker() -> None:
@@ -206,7 +385,7 @@ class SidecarTray:
             return
         self.is_busy = True
         action = self._panel_action
-        self.item_panel_toggle.set_label("Client Panel (DRM): Updating...")
+        self._set_item_label(self.item_panel_toggle, "Client Panel: Updating…")
         self.item_panel_toggle.set_sensitive(False)
 
         def worker() -> None:
@@ -282,8 +461,9 @@ class SidecarTray:
         if self.is_busy:
             return False
         self.indicator.set_icon_full("dialog-warning", "Linux Sidecar configuration error")
-        self.item_header.set_label("Linux Sidecar: Config Error")
-        self.item_client.set_label(f"Error: {err_msg}")
+        self._set_item_label(self.item_header, "Extended Display: Config Error")
+        self._set_item_label(self.item_client, f"Error: {err_msg}")
+        self.item_panel_toggle.set_sensitive(False)
         if send_notification:
             self.controller.notify("Linux Sidecar: Error", err_msg, icon="dialog-error", urgency="critical")
         return False
@@ -292,81 +472,71 @@ class SidecarTray:
         if self.is_busy:
             return False
 
-        active = st["virtual_active"]
+        active = bool(st.get("virtual_active"))
         if active:
             self.indicator.set_icon_full(tray_icon_spec(active=True), "Extended display active")
-            self.item_header.set_label("Extended Display: Active")
-            self.item_toggle.set_label("Turn Off Extended Display")
-            res_info = f"{st['resolution']}@{st['refresh_rate']}Hz"
-            self.item_host.set_label(f"Host ({st['host_name']}): {st['virtual_output']} ({res_info})")
+            self._set_item_label(self.item_header, "Extended Display: Active")
+            self._set_item_label(self.item_toggle, "Turn Off Extended Display")
         else:
             self.indicator.set_icon_full(tray_icon_spec(active=False), "Extended display inactive")
-            self.item_header.set_label("Extended Display: Inactive")
-            self.item_toggle.set_label("Turn On Extended Display")
-            self.item_host.set_label(f"Host ({st['host_name']} | {st['display_backend']}): Off")
+            self._set_item_label(self.item_header, "Extended Display: Inactive")
+            self._set_item_label(self.item_toggle, "Turn On Extended Display")
 
-        if st["client_mode"] == "manual":
-            self.item_client.set_label("Client: Moonlight (connect from any device)")
-            self.item_panel_toggle.set_label("Client Panel (DRM): Unavailable (manual mode)")
+        self._set_item_label(self.item_host, _format_host_tray_label(st))
+        self._sync_layout_menu(str(st.get("position") or self.controller.config.get("position", "right")))
+        self._set_item_label(self.item_client, _format_client_tray_label(st))
+
+        mode = str(st.get("client_mode") or "manual")
+        if mode != "ssh-systemd" or not st.get("client_host"):
+            self._set_item_label(self.item_panel_toggle, "Client Panel: Unavailable")
             self.item_panel_toggle.set_sensitive(False)
-        elif st["client_mode"] == "command":
-            self.item_client.set_label(f"{st['client_name']}: {st['service_state']}")
-            self.item_panel_toggle.set_label("Client Panel (DRM): Unavailable (command mode)")
-            self.item_panel_toggle.set_sensitive(False)
-        elif not st["client_host"]:
-            self.item_client.set_label("Client: Not configured")
-            self.item_panel_toggle.set_label("Client Panel (DRM): Not configured")
-            self.item_panel_toggle.set_sensitive(False)
-        elif st["client_online"]:
-            label = (
-                f"{st['client_name']} ({st['client_host']}): "
-                f"{st['service_state']} | {st['display_state']}"
-            )
-            if st.get("target_mismatch"):
-                label += f" [target mismatch: {st.get('exec_target')}]"
-            self.item_client.set_label(label)
+            self._set_item_visible(self.item_panel_toggle, False)
+        elif st.get("client_online"):
+            self._set_item_visible(self.item_panel_toggle, True)
             panel_off = st.get("panel_is_off")
-            raw_svc = str(st.get("raw_service_state", ""))
+            raw_svc = str(st.get("raw_service_state") or "")
+            is_streaming = bool(st.get("moonlight_streaming"))
             stream_live = bool(
-                st.get("moonlight_streaming")
+                is_streaming
                 or raw_svc in ("active", "activating")
-                or str(st.get("service_state", "")).startswith("active")
+                or str(st.get("service_state") or "").startswith("active")
             )
             if stream_live:
                 if panel_off is True:
                     self._panel_action = "on"
-                    self.item_panel_toggle.set_label("Client Panel (DRM): Wake Panel")
+                    self._set_item_label(self.item_panel_toggle, "Client Panel: Wake Panel")
                     self.item_panel_toggle.set_sensitive(True)
                 else:
                     self._panel_action = "on"
-                    self.item_panel_toggle.set_label("Client Panel (DRM): On (Streaming)")
+                    panel_state = "Streaming" if is_streaming else "In Use"
+                    self._set_item_label(self.item_panel_toggle, f"Client Panel: On ({panel_state})")
                     self.item_panel_toggle.set_sensitive(False)
             elif panel_off is True:
                 self._panel_action = "toggle"
-                self.item_panel_toggle.set_label("Client Panel (DRM): Turn On")
+                self._set_item_label(self.item_panel_toggle, "Client Panel: Turn On")
                 self.item_panel_toggle.set_sensitive(True)
             elif panel_off is False:
                 self._panel_action = "toggle"
-                self.item_panel_toggle.set_label("Client Panel (DRM): Turn Off")
+                self._set_item_label(self.item_panel_toggle, "Client Panel: Turn Off")
                 self.item_panel_toggle.set_sensitive(True)
             else:
                 self._panel_action = "toggle"
-                self.item_panel_toggle.set_label("Client Panel (DRM): Toggle")
+                self._set_item_label(self.item_panel_toggle, "Client Panel: Toggle")
                 self.item_panel_toggle.set_sensitive(True)
         else:
-            self.item_client.set_label(f"{st['client_name']} ({st['client_host']}): Offline")
-            self.item_panel_toggle.set_label("Client Panel (DRM): Offline")
+            self._set_item_visible(self.item_panel_toggle, True)
+            self._set_item_label(self.item_panel_toggle, "Client Panel: Offline")
             self.item_panel_toggle.set_sensitive(False)
 
         if send_notification:
             state_str = "ACTIVE" if active else "INACTIVE"
-            if st["client_mode"] == "manual":
+            if mode == "manual":
                 client_str = "manual"
             else:
-                client_str = "Online" if st["client_online"] else "Offline"
+                client_str = "Online" if st.get("client_online") else "Offline"
             self.controller.notify(
                 "Linux Sidecar Status",
-                f"Display: {state_str} | {st['client_name']}: {client_str}",
+                f"Display: {state_str} | {st.get('client_name', 'Client')}: {client_str}",
                 icon=notification_icon(active=active),
             )
         return False

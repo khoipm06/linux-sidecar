@@ -16,8 +16,10 @@ from typing import Any, Iterator
 from linux_sidecar.backends import DisplayBackend, create_backend, detect_backend_name
 from linux_sidecar.clients import create_client_adapter
 from linux_sidecar.config import (
+    VALID_POSITIONS,
     effective_host_name,
     load_config,
+    save_config,
     str_field,
     validate_config,
 )
@@ -282,6 +284,34 @@ class SidecarController:
         if verbose:
             print(msg, file=sys.stdout if ok else sys.stderr)
         return ok, msg
+
+    def set_position(self, position: str) -> tuple[bool, str]:
+        pos = str(position).strip().lower()
+        if pos not in VALID_POSITIONS:
+            return False, f"Invalid display position '{position}'."
+        with self._lifecycle_lock():
+            cfg = self.reload_config().copy()
+            cfg["position"] = pos
+            errors = validate_config(cfg, require_client=False)
+            if errors:
+                return False, "; ".join(errors)
+            try:
+                save_config(self.config_path, cfg)
+            except OSError as exc:
+                return False, f"Failed to save configuration: {exc}"
+            self.config = cfg
+
+            backend = self.get_backend()
+            if backend is not None and backend.is_available() and backend.is_active():
+                previously_disabled = [
+                    o.name
+                    for o in backend.list_outputs()
+                    if o.name != backend.virtual_output_name() and not o.enabled
+                ]
+                if not backend.arrange(previously_disabled):
+                    return False, f"Saved layout '{pos}', but failed to rearrange active displays."
+                return True, f"Display layout moved to {pos}."
+            return True, f"Display layout set to {pos}."
 
     def hook_start(
         self,
