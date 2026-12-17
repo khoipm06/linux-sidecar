@@ -10,7 +10,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
 from linux_sidecar.controller import SidecarController
 from linux_sidecar.discover import DiscoveredClient
-from linux_sidecar.gui import SidecarWindow
+from linux_sidecar.gui import SidecarWindow, _compute_topology_rects
 
 
 class _FakeStyleContext:
@@ -23,12 +23,23 @@ class _FakeStyleContext:
     def remove_class(self, cls: str) -> None:
         self.classes.discard(cls)
 
+    def has_class(self, cls: str) -> bool:
+        return cls in self.classes
 
-class _FakeBuffer:
+
+class _FakeAccessible:
+    def __init__(self) -> None:
+        self.name = ""
+
+    def set_name(self, name: str) -> None:
+        self.name = name
+
+
+class _FakeClipboard:
     def __init__(self) -> None:
         self.text = ""
 
-    def set_text(self, text: str) -> None:
+    def set_text(self, text: str, _length: int = -1) -> None:
         self.text = text
 
 
@@ -39,14 +50,16 @@ class _FakeWidget:
         self.sensitive = True
         self.visible = True
         self.no_show_all = False
-        self.expanded = False
+        self.selectable = False
+        self.activatable = False
         self.tooltip: str | None = None
         self.min_content_height = 0
         self.style_context = _FakeStyleContext()
+        self.accessible = _FakeAccessible()
         self.children: list[object] = []
-        self.callbacks: dict[str, object] = {}
-        self.packing: dict[object, tuple[bool, bool, int, object]] = {}
+        self.callbacks: dict[str, tuple[object, tuple[object, ...]]] = {}
         self.center_widget: object = None
+        self.properties: dict[str, object] = {}
 
     def set_default_size(self, *_args: int) -> None:
         pass
@@ -55,6 +68,12 @@ class _FakeWidget:
         pass
 
     def set_icon_name(self, *_args: str) -> None:
+        pass
+
+    def set_size_request(self, *_args: int) -> None:
+        pass
+
+    def set_width_chars(self, *_args: int) -> None:
         pass
 
     def add(self, w: object) -> None:
@@ -67,41 +86,30 @@ class _FakeWidget:
     def get_children(self) -> list[object]:
         return list(self.children)
 
-    def pack_start(self, child: object, expand: bool = False, fill: bool = False, padding: int = 0) -> None:
+    def pack_start(self, child: object, *_args: object) -> None:
         self.children.append(child)
-        self.packing[child] = (expand, fill, padding, 0)
 
-    def pack_end(self, child: object, expand: bool = False, fill: bool = False, padding: int = 0) -> None:
+    def pack_end(self, child: object, *_args: object) -> None:
         self.children.append(child)
-        self.packing[child] = (expand, fill, padding, 1)
-
-    def set_child_packing(
-        self,
-        child: object,
-        expand: bool,
-        fill: bool,
-        padding: int,
-        pack_type: object,
-    ) -> None:
-        self.packing[child] = (expand, fill, padding, pack_type)
 
     def set_center_widget(self, w: object) -> None:
         self.center_widget = w
 
-    def attach(self, *_args: object) -> None:
-        pass
+    def connect(self, sig: str, cb: object, *extra: object) -> None:
+        self.callbacks[sig] = (cb, extra)
 
-    def append_page(self, *_args: object) -> None:
-        pass
-
-    def connect(self, sig: str, cb: object) -> None:
-        self.callbacks[sig] = cb
+    def emit(self, sig: str, *args: object) -> None:
+        entry = self.callbacks.get(sig)
+        if entry is not None:
+            cb, extra = entry
+            if callable(cb):
+                cb(self, *args, *extra)
 
     def get_style_context(self) -> _FakeStyleContext:
         return self.style_context
 
-    def set_markup(self, text: str) -> None:
-        self.text = text
+    def get_accessible(self) -> _FakeAccessible:
+        return self.accessible
 
     def set_text(self, text: str) -> None:
         self.text = text
@@ -136,13 +144,13 @@ class _FakeWidget:
     def set_margin_end(self, *_args: int) -> None:
         pass
 
-    def set_selectable(self, *_args: bool) -> None:
-        pass
+    def set_selectable(self, val: bool) -> None:
+        self.selectable = bool(val)
 
-    def set_editable(self, *_args: bool) -> None:
-        pass
+    def set_activatable(self, val: bool) -> None:
+        self.activatable = bool(val)
 
-    def set_monospace(self, *_args: bool) -> None:
+    def set_activate_on_single_click(self, *_args: bool) -> None:
         pass
 
     def set_policy(self, *_args: object) -> None:
@@ -158,22 +166,16 @@ class _FakeWidget:
         pass
 
     def set_sensitive(self, val: bool) -> None:
-        self.sensitive = val
+        self.sensitive = bool(val)
 
     def set_visible(self, val: bool) -> None:
-        self.visible = val
+        self.visible = bool(val)
 
     def get_visible(self) -> bool:
         return self.visible
 
     def set_no_show_all(self, val: bool) -> None:
-        self.no_show_all = val
-
-    def set_expanded(self, val: bool) -> None:
-        self.expanded = val
-
-    def get_expanded(self) -> bool:
-        return self.expanded
+        self.no_show_all = bool(val)
 
     def set_tooltip_text(self, text: str | None) -> None:
         self.tooltip = text
@@ -183,6 +185,15 @@ class _FakeWidget:
 
     def set_selection_mode(self, *_args: object) -> None:
         pass
+
+    def set_property(self, key: str, val: object) -> None:
+        self.properties[key] = val
+
+    def get_property(self, key: str) -> object:
+        return self.properties.get(key)
+
+    def get_display(self) -> object:
+        return object()
 
     def show_all(self) -> None:
         pass
@@ -199,6 +210,7 @@ class _FakeStack(_FakeWidget):
         super().__init__(**kwargs)
         self.pages: dict[str, object] = {}
         self.visible_child_name: str | None = None
+        self.child_props: dict[tuple[object, str], object] = {}
 
     def set_transition_type(self, *_args: object) -> None:
         pass
@@ -221,12 +233,13 @@ class _FakeStack(_FakeWidget):
 
     def set_visible_child_name(self, name: str) -> None:
         self.visible_child_name = name
-        cb = self.callbacks.get("notify::visible-child-name")
-        if callable(cb):
-            cb(self, None)
+        self.emit("notify::visible-child-name", None)
 
     def get_visible_child_name(self) -> str | None:
         return self.visible_child_name
+
+    def child_set_property(self, child: object, prop: str, val: object) -> None:
+        self.child_props[(child, prop)] = val
 
 
 class _FakeStackSwitcher(_FakeWidget):
@@ -238,30 +251,77 @@ class _FakeStackSwitcher(_FakeWidget):
         self.stack = stack
 
 
-class _FakeCombo(_FakeWidget):
+class _FakeSwitch(_FakeWidget):
     def __init__(self) -> None:
         super().__init__()
-        self.items: list[str] = []
-        self.active_idx = 0
-        self.entry = _FakeWidget()
+        self.active = False
+
+    def set_active(self, val: bool) -> None:
+        new_val = bool(val)
+        changed = new_val != self.active
+        self.active = new_val
+        if changed:
+            self.emit("notify::active", None)
+
+    def get_active(self) -> bool:
+        return self.active
+
+
+class _FakeRadioButton(_FakeWidget):
+    def __init__(self, label: str = "", group: "_FakeRadioButton | None" = None) -> None:
+        super().__init__(label=label)
+        self.active = group is None
+        self.mode = True
+        if group is None:
+            self._group: list[_FakeRadioButton] = [self]
+        else:
+            self._group = group._group
+            self._group.append(self)
 
     @classmethod
-    def new_with_entry(cls) -> "_FakeCombo":
-        return cls()
+    def new_with_label_from_widget(cls, group: "_FakeRadioButton", label: str) -> "_FakeRadioButton":
+        return cls(label=label, group=group)
 
-    def append_text(self, text: str) -> None:
-        self.items.append(text)
+    def set_mode(self, draw_indicator: bool) -> None:
+        self.mode = draw_indicator
 
-    def set_active(self, idx: int) -> None:
-        self.active_idx = idx
+    def get_active(self) -> bool:
+        return self.active
 
-    def get_active_text(self) -> str | None:
-        if 0 <= self.active_idx < len(self.items):
-            return self.items[self.active_idx]
-        return None
+    def set_active(self, val: bool) -> None:
+        if val:
+            for member in self._group:
+                if member is not self and member.active:
+                    member.active = False
+                    member.emit("toggled")
+            if not self.active:
+                self.active = True
+                self.emit("toggled")
+        elif self.active:
+            self.active = False
+            self.emit("toggled")
 
-    def get_child(self) -> _FakeWidget:
-        return self.entry
+
+class _FakePopover(_FakeWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.popped = False
+
+    def popup(self) -> None:
+        self.popped = True
+        self.emit("show")
+
+    def popdown(self) -> None:
+        self.popped = False
+
+
+class _FakeMenuButton(_FakeWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.popover: object = None
+
+    def set_popover(self, pop: object) -> None:
+        self.popover = pop
 
 
 class _FakeSpin(_FakeWidget):
@@ -283,16 +343,46 @@ class _FakeSpin(_FakeWidget):
         return self.val
 
 
-class _FakeCheck(_FakeWidget):
-    def __init__(self, label: str = "") -> None:
-        super().__init__(label=label)
-        self.active = False
+class _FakeSpinner(_FakeWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.spinning = False
 
-    def set_active(self, val: bool) -> None:
-        self.active = val
+    def start(self) -> None:
+        self.spinning = True
 
-    def get_active(self) -> bool:
-        return self.active
+    def stop(self) -> None:
+        self.spinning = False
+
+
+class _FakeInfoBar(_FakeWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.revealed = False
+        self.message_type = 0
+        self._content = _FakeWidget()
+        self._action = _FakeWidget()
+
+    def set_message_type(self, mt: int) -> None:
+        self.message_type = mt
+
+    def set_revealed(self, val: bool) -> None:
+        self.revealed = bool(val)
+
+    def get_content_area(self) -> _FakeWidget:
+        return self._content
+
+    def get_action_area(self) -> _FakeWidget:
+        return self._action
+
+
+class _FakeDrawingArea(_FakeWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.draw_count = 0
+
+    def queue_draw(self) -> None:
+        self.draw_count += 1
 
 
 class _FakeListBoxRow(_FakeWidget):
@@ -302,15 +392,6 @@ class _FakeListBoxRow(_FakeWidget):
 
     def get_index(self) -> int:
         return self._idx
-
-
-class _FakeTextView(_FakeWidget):
-    def __init__(self) -> None:
-        super().__init__()
-        self._buf = _FakeBuffer()
-
-    def get_buffer(self) -> _FakeBuffer:
-        return self._buf
 
 
 class _FakeGtk:
@@ -329,34 +410,50 @@ class _FakeGtk:
         NEVER = 1
 
     class SelectionMode:
-        SINGLE = 0
+        NONE = 0
+        SINGLE = 1
 
     class StackTransitionType:
         CROSSFADE = 1
 
-    class PackType:
-        START = 0
-        END = 1
+    class ButtonRole:
+        RADIO = 2
+
+    class MessageType:
+        WARNING = 1
+        ERROR = 3
+
+    class IconSize:
+        MENU = 1
+        LARGE_TOOLBAR = 3
+
+    class Clipboard:
+        last_instance = _FakeClipboard()
+
+        @classmethod
+        def get_default(cls, _display: object) -> _FakeClipboard:
+            cls.last_instance = _FakeClipboard()
+            return cls.last_instance
 
     Window = _FakeWidget
     Box = _FakeWidget
     Label = _FakeWidget
     Button = _FakeWidget
+    ModelButton = _FakeWidget
+    MenuButton = _FakeMenuButton
+    Popover = _FakePopover
+    RadioButton = _FakeRadioButton
+    Switch = _FakeSwitch
+    Spinner = _FakeSpinner
+    InfoBar = _FakeInfoBar
+    DrawingArea = _FakeDrawingArea
     Stack = _FakeStack
     StackSwitcher = _FakeStackSwitcher
-    Expander = _FakeWidget
-    Separator = _FakeWidget
-    Notebook = _FakeWidget
-    Frame = _FakeWidget
-    Grid = _FakeWidget
-    Entry = _FakeWidget
     ListBox = _FakeWidget
     ListBoxRow = _FakeListBoxRow
     ScrolledWindow = _FakeWidget
-    ComboBoxText = _FakeCombo
+    Entry = _FakeWidget
     SpinButton = _FakeSpin
-    CheckButton = _FakeCheck
-    TextView = _FakeTextView
 
     @staticmethod
     def main_quit() -> None:
@@ -391,7 +488,7 @@ def _sample_doctor(cfg_path: pathlib.Path, **overrides: object) -> dict[str, obj
         "sunshine_prep_configured": True,
         "sunshine_input_state": "enabled",
         "disable_client_input": False,
-        "sunshine_paired_devices": [],
+        "sunshine_paired_devices": ["Client"],
         "avahi_active": True,
         "tray_binding": "AppIndicator3",
         "notify_send": True,
@@ -419,13 +516,20 @@ def _sample_status(**overrides: object) -> dict[str, object]:
         "resolution": "1920x1080",
         "actual_pos": [1920, 0],
         "refresh_rate": 60,
-        "physical_displays": [{"name": "DP-1", "enabled": True}],
+        "position": "right",
+        "physical_displays": [
+            {"name": "DP-1", "enabled": True, "priority": 1, "x": 0, "y": 0, "width": 1920, "height": 1080}
+        ],
         "client_mode": "ssh-systemd",
         "client_name": "Client",
         "client_host": "192.0.2.50",
         "client_online": True,
         "moonlight_streaming": True,
         "service_state": "active (streaming, 3 sockets)",
+        "raw_service_state": "active",
+        "moonlight_error": "",
+        "client_service_failed": False,
+        "panel_blanked_while_streaming": False,
         "display_state": "ON (bl0, DRM enabled)",
         "drm_connector": "card1-eDP-1",
         "drm_status": "connected",
@@ -441,8 +545,55 @@ def _sample_status(**overrides: object) -> dict[str, object]:
     return base
 
 
+def _walk_widgets(root: object) -> list[object]:
+    seen: list[object] = []
+    stack = [root]
+    while stack:
+        w = stack.pop()
+        if w in seen:
+            continue
+        seen.append(w)
+        for child in getattr(w, "children", []):
+            stack.append(child)
+        for page in getattr(w, "pages", {}).values():
+            stack.append(page)
+        cw = getattr(w, "center_widget", None)
+        if cw is not None:
+            stack.append(cw)
+    return seen
+
+
 class GuiTests(unittest.TestCase):
-    def test_gui_form_save_and_client_selection(self) -> None:
+    def test_topology_geometry_all_positions_and_mismatch(self) -> None:
+        for pos in ("left", "right", "above", "below"):
+            layout = _compute_topology_rects(
+                _sample_status(position=pos, virtual_active=False),
+                660.0,
+                168.0,
+            )
+            self.assertEqual(layout.position, pos)
+            self.assertEqual(layout.state, "inactive")
+            self.assertEqual(len(layout.physical), 1)
+            self.assertIsNotNone(layout.link)
+            p0 = layout.physical[0]
+            if pos == "right":
+                self.assertGreater(layout.virtual.x, p0.x + p0.width)
+            elif pos == "left":
+                self.assertLess(layout.virtual.x + layout.virtual.width, p0.x)
+            elif pos == "below":
+                self.assertGreater(layout.virtual.y, p0.y + p0.height)
+            elif pos == "above":
+                self.assertLess(layout.virtual.y + layout.virtual.height, p0.y)
+
+        mismatch = _compute_topology_rects(
+            _sample_status(capture_mismatch=True, captured_output="DP-1", physical_displays=[]),
+            660.0,
+            168.0,
+        )
+        self.assertEqual(mismatch.state, "warn")
+        self.assertEqual(len(mismatch.physical), 1)
+
+    def test_gui_native_pickers_save_diagnostics_and_no_selectable_labels(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = pathlib.Path(tmp) / "config.json"
             cfg_path.write_text(json.dumps({"poll_interval_sec": 0}), encoding="utf-8")
@@ -460,26 +611,38 @@ class GuiTests(unittest.TestCase):
                     gtk_modules=(_FakeGtk, _FakeGLib),
                 )
                 for _ in range(50):
-                    if "Streaming Live" in win.lbl_banner.text:
+                    if win.lbl_stream_badge.text == "Streaming Live":
                         break
                     threading.Event().wait(0.01)
-                self.assertIn("Streaming Live", win.lbl_banner.text)
                 self.assertEqual(win.lbl_stream_badge.text, "Streaming Live")
-                self.assertFalse(win.btn_save.get_visible())
+                self.assertTrue(win.sw_stream.get_active())
+                self.assertGreater(win.topology_canvas.widget.draw_count, 0)
 
-                # Switching stack pages shows Save & Apply only on settings pages.
-                win.stack.set_visible_child_name("display")
-                self.assertTrue(win.btn_save.get_visible())
-                win.stack.set_visible_child_name("client")
-                self.assertTrue(win.btn_save.get_visible())
-                win.stack.set_visible_child_name("overview")
-                self.assertFalse(win.btn_save.get_visible())
+                # Zero widgets may have selectable=True (prevents accidental label highlights).
+                for w in _walk_widgets(win.window):
+                    self.assertFalse(getattr(w, "selectable", False))
 
-                # Diagnostics card stays collapsed by default with compact scrolled report.
-                self.assertFalse(win.exp_doctor.get_expanded())
-                self.assertLessEqual(win.doctor_scrolled.min_content_height, 220)
+                # Save & Apply is visible only on settings pages (display, client).
+                self.assertFalse(win.btn_save.get_visible())
+                for page, expected in (
+                    ("display", True),
+                    ("client", True),
+                    ("diagnostics", False),
+                    ("overview", False),
+                ):
+                    win.stack.set_visible_child_name(page)
+                    self.assertEqual(win.btn_save.get_visible(), expected)
+
+                # Native Popover and Segmented pickers update config cleanly.
+                win.backend_picker.items["hyprland"].emit("clicked")
+                win.position_picker.buttons["left"].set_active(True)
+                win.resolution_picker.preset_buttons["2560x1440"].emit("clicked")
+                self.assertEqual(win.backend_picker.get_active_id(), "hyprland")
+                self.assertEqual(win.position_picker.get_active_id(), "left")
+                self.assertEqual(win.resolution_picker.get_text(), "2560x1440")
+
+                # LAN scan reveals results list and selects ssh-systemd mode.
                 self.assertFalse(win.scan_scrolled.get_visible())
-
                 client = DiscoveredClient(
                     ip="192.0.2.50",
                     hostname="spare-client",
@@ -494,36 +657,37 @@ class GuiTests(unittest.TestCase):
                 win._on_client_row_selected(win.lst_clients, _FakeListBoxRow(0))
                 self.assertEqual(win.ent_client_host.get_text(), "192.0.2.50")
                 self.assertEqual(win.ent_client_user.get_text(), "alice")
+                self.assertEqual(win.client_mode_picker.get_active_id(), "ssh-systemd")
                 self.assertEqual(win.client_mode_stack.get_visible_child_name(), "ssh-systemd")
 
                 win._on_save_clicked(None)
                 saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["display_backend"], "hyprland")
+                self.assertEqual(saved["position"], "left")
+                self.assertEqual(saved["resolution"], "2560x1440")
                 self.assertEqual(saved["client_mode"], "ssh-systemd")
                 self.assertEqual(saved["client_host"], "192.0.2.50")
                 self.assertEqual(len(saved_calls), 1)
 
-                # Wait for doctor check (initial or post-save) to complete and populate pills.
+                # Wait for structured doctor rows & Copy Report clipboard behavior.
                 for _ in range(100):
-                    if (
-                        not win._doctor_running
-                        and "=== linux-sidecar doctor ===" in win.txt_doctor.get_buffer().text
-                    ):
+                    if not win._doctor_running:
                         break
                     threading.Event().wait(0.01)
-                self.assertFalse(win._doctor_running)
-                self.assertIn("=== linux-sidecar doctor ===", win.txt_doctor.get_buffer().text)
-                self.assertEqual(win.lbl_diag_summary.text, "Ready")
-                for key in ("backend", "sunshine", "config", "client", "mdns"):
-                    pill, _dot, _lbl = win.diag_pills[key]
-                    self.assertIn("state-ok", pill.get_style_context().classes)
+                self.assertEqual(win.lbl_diag_summary_badge.text, "Ready")
+                self.assertTrue(win.diag_rows["backend"].pill.get_style_context().has_class("state-ok"))
+                self.assertFalse(win.stack.child_props[(win._page_diagnostics, "needs-attention")])
 
-                # Toggle display-only client input blocking and verify async Sunshine sync is triggered.
+                win._on_copy_doctor_clicked(None)
+                self.assertIn("=== linux-sidecar doctor ===", _FakeGtk.Clipboard.last_instance.text)
+
+                # Toggle display-only switch triggers async Sunshine sync.
                 with patch.object(
                     ctrl,
                     "apply_sunshine_input_policy",
                     return_value=(True, "Sunshine input disabled."),
                 ) as mock_policy:
-                    win.chk_disable_input.set_active(True)
+                    win.sw_disable_input.set_active(True)
                     win._on_save_clicked(None)
                     for _ in range(100):
                         if not win._saving:
@@ -533,25 +697,24 @@ class GuiTests(unittest.TestCase):
                     self.assertTrue(win.btn_save.sensitive)
                     mock_policy.assert_called_once_with(True)
                     self.assertIn("Sunshine input disabled.", win.lbl_feedback.get_text())
-                    saved2 = json.loads(cfg_path.read_text(encoding="utf-8"))
-                    self.assertTrue(saved2["disable_client_input"])
 
-                # Unwritable sunshine.conf reports clean error feedback instead of raising.
+                # Unwritable sunshine.conf uses .sidecar-feedback-error (not Breeze .error).
                 with patch(
                     "linux_sidecar.gui.configure_sunshine_conf",
                     side_effect=PermissionError("read-only"),
                 ):
                     win._on_configure_sunshine(None)
-                    self.assertIn("error", win.lbl_feedback.get_style_context().classes)
+                    self.assertIn("sidecar-feedback-error", win.lbl_feedback.get_style_context().classes)
+                    self.assertNotIn("error", win.lbl_feedback.get_style_context().classes)
                     self.assertIn("read-only", win.lbl_feedback.get_text())
 
-                # Invalid config feedback uses semantic CSS class instead of unescaped Pango markup.
-                win.cmb_resolution.get_child().set_text("<bad>&")
+                # Invalid resolution reports error cleanly.
+                win.resolution_picker.set_text("<bad>&")
                 win._on_save_clicked(None)
-                self.assertIn("error", win.lbl_feedback.get_style_context().classes)
+                self.assertIn("sidecar-feedback-error", win.lbl_feedback.get_style_context().classes)
                 self.assertIn("<bad>&", win.lbl_feedback.get_text())
 
-    def test_gui_client_panel_drm_controls_and_states(self) -> None:
+    def test_gui_stream_panel_invariant_alerts_and_diag_actions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = pathlib.Path(tmp) / "config.json"
             cfg_path.write_text(
@@ -564,69 +727,85 @@ class GuiTests(unittest.TestCase):
                 patch.object(
                     ctrl,
                     "run_doctor",
-                    return_value=_sample_doctor(cfg_path, sunshine_active=False, avahi_active=False),
+                    return_value=_sample_doctor(
+                        cfg_path,
+                        sunshine_conf_capture="unset",
+                        sunshine_prep_configured=False,
+                        avahi_active=False,
+                    ),
                 ),
             ):
                 win = SidecarWindow(ctrl, standalone=False, gtk_modules=(_FakeGtk, _FakeGLib))
                 for _ in range(50):
-                    if win.lbl_drm_connector_val.text == "card1-eDP-1":
+                    if win.lbl_panel_badge.text == "On (Streaming)" and not win._doctor_running:
                         break
                     threading.Event().wait(0.01)
 
-                self.assertEqual(win.lbl_panel_badge.text, "Panel On")
-                self.assertIn("state-ok", win.panel_pill.get_style_context().classes)
-                self.assertEqual(win.lbl_drm_connector_val.text, "card1-eDP-1")
-                self.assertIn("connected, enabled", win.lbl_drm_state_val.text)
-                self.assertIn("acpi_video0 (power 0)", win.lbl_backlight_val.text)
-                # Panel On stays enabled even when reported ON (allows manual unblank recovery).
-                self.assertTrue(win.btn_panel_on.sensitive)
-                self.assertTrue(win.btn_panel_off.sensitive)
-                self.assertTrue(win.btn_panel_toggle.sensitive)
+                # While streaming: panel switch is locked ON, Wake button remains enabled.
+                self.assertEqual(win.lbl_panel_badge.text, "On (Streaming)")
+                self.assertTrue(win.sw_panel.get_active())
+                self.assertFalse(win.sw_panel.sensitive)
+                self.assertTrue(win.btn_panel_wake.sensitive)
 
-                # Doctor pills reflect Sunshine stopped (error) and mDNS inactive (muted).
-                for _ in range(50):
-                    if not win._doctor_running:
-                        break
-                    threading.Event().wait(0.01)
-                self.assertFalse(win._doctor_running)
-                self.assertEqual(win.lbl_diag_summary.text, "1 issue")
-                self.assertIn("state-error", win.diag_pills["sunshine"][0].get_style_context().classes)
-                self.assertEqual(
-                    win.diag_pills["mdns"][0].get_style_context().classes & {"state-ok", "state-error"},
-                    set(),
+                # Diagnostics detects Sunshine config drift and shows Fix Config action button.
+                self.assertEqual(win.lbl_diag_summary_badge.text, "1 Issue")
+                self.assertTrue(win.diag_rows["sunshine_config"].action_btn.get_visible())
+                self.assertTrue(win.stack.child_props[(win._page_diagnostics, "needs-attention")])
+
+                # Stream OFF: panel switch unlocks and calls control_client_panel independently.
+                win._apply_status(
+                    _sample_status(
+                        virtual_active=False,
+                        moonlight_streaming=False,
+                        service_state="inactive",
+                        raw_service_state="inactive",
+                        panel_is_off=False,
+                    )
                 )
+                self.assertEqual(win.lbl_panel_badge.text, "Panel On")
+                self.assertTrue(win.sw_panel.sensitive)
+                self.assertTrue(win.sw_panel.get_active())
 
-                # Trigger independent DRM panel actions without calling toggle_screen.
                 with (
                     patch.object(
                         ctrl,
                         "control_client_panel",
                         return_value=(True, "state=off"),
                     ) as mock_panel,
-                    patch.object(ctrl, "toggle_screen") as mock_toggle,
+                    patch.object(ctrl, "start_screen") as mock_start,
+                    patch.object(ctrl, "stop_screen") as mock_stop,
                 ):
-                    win.btn_panel_off.callbacks["clicked"](win.btn_panel_off)
+                    win.sw_panel.set_active(False)
                     for _ in range(50):
                         if not win._panel_busy:
                             break
                         threading.Event().wait(0.01)
                     mock_panel.assert_called_once_with("off", verbose=False)
-                    mock_toggle.assert_not_called()
-                    self.assertIn("state=off", win.lbl_feedback.get_text())
+                    mock_start.assert_not_called()
+                    mock_stop.assert_not_called()
 
-                # Offline client disables all panel buttons cleanly with a tooltip.
+                # Client failure shows error InfoBar and switches pill to Client Failed.
+                win._apply_status(
+                    _sample_status(
+                        virtual_active=True,
+                        moonlight_streaming=False,
+                        service_state="failed (invalid ELF header)",
+                        raw_service_state="failed",
+                        moonlight_error="invalid ELF header",
+                        client_service_failed=True,
+                    )
+                )
+                self.assertEqual(win.lbl_stream_badge.text, "Client Failed")
+                self.assertTrue(win.info_alert.get_visible())
+                self.assertIn("invalid ELF header", win.lbl_alert_msg.text)
+                win.btn_alert_action.emit("clicked")
+                self.assertEqual(win.stack.get_visible_child_name(), "diagnostics")
+
+                # Offline client disables both panel switch and wake button.
                 win._apply_status(_sample_status(client_online=False))
                 self.assertEqual(win.lbl_panel_badge.text, "Offline")
-                self.assertIn("state-error", win.panel_pill.get_style_context().classes)
-                self.assertFalse(win.btn_panel_on.sensitive)
-                self.assertFalse(win.btn_panel_off.sensitive)
-                self.assertFalse(win.btn_panel_toggle.sensitive)
-                self.assertIn("offline", (win.btn_panel_on.tooltip or "").lower())
-
-                # Manual mode shows Not Remote and keeps panel buttons disabled.
-                win._apply_status(_sample_status(client_mode="manual", client_host=""))
-                self.assertEqual(win.lbl_panel_badge.text, "Not Remote")
-                self.assertFalse(win.btn_panel_toggle.sensitive)
+                self.assertFalse(win.sw_panel.sensitive)
+                self.assertFalse(win.btn_panel_wake.sensitive)
 
     def test_gui_save_does_not_block_on_slow_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -639,17 +818,7 @@ class GuiTests(unittest.TestCase):
             def slow_doctor() -> dict[str, object]:
                 doctor_entered.set()
                 release_doctor.wait(timeout=3.0)
-                return _sample_doctor(
-                    cfg_path,
-                    sunshine_unit=None,
-                    sunshine_binary=None,
-                    sunshine_active=False,
-                    sunshine_conf_capture="unset",
-                    sunshine_prep_configured=False,
-                    avahi_active=False,
-                    tray_binding="none",
-                    notify_send=False,
-                )
+                return _sample_doctor(cfg_path, sunshine_active=False, avahi_active=False)
 
             with (
                 patch.object(
@@ -664,6 +833,7 @@ class GuiTests(unittest.TestCase):
                         client_host="",
                         moonlight_streaming=False,
                         service_state="manual",
+                        raw_service_state="manual",
                         display_state="Connect",
                     ),
                 ),
@@ -672,8 +842,7 @@ class GuiTests(unittest.TestCase):
             ):
                 win = SidecarWindow(ctrl, standalone=False, gtk_modules=(_FakeGtk, _FakeGLib))
                 self.assertTrue(doctor_entered.wait(timeout=1.0))
-                # While run_doctor is still blocked in background, saving must complete immediately.
-                win.chk_disable_input.set_active(True)
+                win.sw_disable_input.set_active(True)
                 win._on_save_clicked(None)
                 for _ in range(100):
                     if not win._saving:

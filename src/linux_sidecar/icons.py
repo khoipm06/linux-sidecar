@@ -43,7 +43,9 @@ def configure_app_identity(glib_mod: Any, gtk_mod: Any | None = None) -> None:
     set_app_name = getattr(glib_mod, "set_application_name", None)
     if callable(set_app_name):
         try:
-            set_app_name(APP_NAME)
+            get_app_name = getattr(glib_mod, "get_application_name", None)
+            if not (callable(get_app_name) and get_app_name() == APP_NAME):
+                set_app_name(APP_NAME)
         except Exception:
             pass
 
