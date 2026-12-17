@@ -231,6 +231,16 @@ echo "systemctl $*" >> "{log_file}"
         parsed["moonlight_error"] = "Connection timed out"
         self.assertEqual(format_service_state(parsed), "active (streaming, 3 sockets)")
 
+        # Failed service reports error detail; DPMS off marks panel as off/blanked.
+        parsed_fail = parse_remote_status_output(
+            "service_state=failed\nbacklight_device=bl0\nbacklight_power=0\n"
+            "drm_status=connected\ndrm_enabled=enabled\ndrm_dpms=Off\n"
+            "moonlight_error=invalid ELF header\n"
+        )
+        self.assertEqual(format_service_state(parsed_fail), "failed (invalid ELF header)")
+        from linux_sidecar.clients.ssh_systemd import infer_panel_is_off
+        self.assertTrue(infer_panel_is_off(parsed_fail))
+
     def test_hook_start_reads_sunshine_env_vars_and_empty_flags(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

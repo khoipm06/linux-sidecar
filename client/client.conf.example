@@ -39,3 +39,11 @@ SCREEN_TOGGLE_KEY="ctrl+alt+enter"
 
 # Minimum interval in seconds between consecutive shortcut toggles.
 SCREEN_TOGGLE_DEBOUNCE="2.0"
+
+# Systemd unit name of the Moonlight stream service. While this unit is active,
+# panel power stays on and local/remote power-off actions are refused.
+STREAM_SERVICE="moonlight.service"
+
+# Panel behavior after a clean stream stop ("off", "restore", or "keep").
+# Crashes or failed starts always restore the TTY and leave the panel on.
+STREAM_STOP_PANEL="off"

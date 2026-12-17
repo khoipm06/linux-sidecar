@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import os
 import pathlib
 import platform
@@ -9,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import Any
+from typing import Any, Iterator
 
 from linux_sidecar.backends import DisplayBackend, create_backend, detect_backend_name
 from linux_sidecar.clients import create_client_adapter
@@ -53,7 +55,35 @@ class SidecarController:
     def __init__(self, config_path: pathlib.Path, config: dict[str, Any] | None = None):
         self.config_path = config_path
         self._lock = threading.RLock()
+        self._lifecycle_depth = 0
         self.config = config if config is not None else load_config(config_path)
+
+    @contextlib.contextmanager
+    def _lifecycle_lock(self) -> Iterator[None]:
+        with self._lock:
+            self._lifecycle_depth += 1
+            fd: int | None = None
+            if self._lifecycle_depth == 1:
+                runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+                lock_dir = pathlib.Path(runtime_dir) if runtime_dir else self.config_path.parent
+                try:
+                    lock_dir.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(lock_dir / "linux-sidecar.lock", os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except OSError:
+                    if fd is not None:
+                        os.close(fd)
+                        fd = None
+            try:
+                yield
+            finally:
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(fd)
+                self._lifecycle_depth -= 1
 
     def reload_config(self) -> dict[str, Any]:
         with self._lock:
@@ -102,6 +132,10 @@ class SidecarController:
         return f"Backend '{backend.name}' is missing required dependencies: {', '.join(missing)}."
 
     def start_screen(self, verbose: bool = True) -> tuple[bool, str]:
+        with self._lifecycle_lock():
+            return self._start_screen_locked(verbose=verbose)
+
+    def _start_screen_locked(self, verbose: bool = True) -> tuple[bool, str]:
         errors = validate_config(self.config, require_client=True)
         if errors:
             msg = "; ".join(errors)
@@ -153,6 +187,7 @@ class SidecarController:
         if was_active and adapter.mode != "manual":
             known_outputs = {o.name for o in backend.list_outputs()} | {virtual_name}
             captured = detect_sunshine_captured_output(known_outputs)
+            bounced = False
             if captured and captured != virtual_name:
                 if verbose:
                     print(
@@ -160,6 +195,14 @@ class SidecarController:
                         "reconnecting client..."
                     )
                 adapter.stop()
+                bounced = True
+            if not bounced and adapter.mode == "ssh-systemd":
+                cst = adapter.status()
+                raw_svc = cst.get("raw_service_state", "")
+                if raw_svc == "active" and cst.get("moonlight_error") and not cst.get("moonlight_streaming"):
+                    adapter.stop()
+                elif raw_svc == "active" and cst.get("panel_is_off") is True:
+                    adapter.panel_action("on")
 
         if verbose:
             print(f"[3/3] Preparing client ({adapter.mode})...")
@@ -184,6 +227,10 @@ class SidecarController:
         return False, client_msg
 
     def stop_screen(self, verbose: bool = True) -> tuple[bool, str]:
+        with self._lifecycle_lock():
+            return self._stop_screen_locked(verbose=verbose)
+
+    def _stop_screen_locked(self, verbose: bool = True) -> tuple[bool, str]:
         errors = validate_config(self.config, require_client=False)
         if errors:
             msg = "; ".join(errors)
@@ -218,9 +265,10 @@ class SidecarController:
         return True, msg
 
     def toggle_screen(self, verbose: bool = True) -> tuple[bool, str]:
-        if self.is_active():
-            return self.stop_screen(verbose=verbose)
-        return self.start_screen(verbose=verbose)
+        with self._lifecycle_lock():
+            if self.is_active():
+                return self._stop_screen_locked(verbose=verbose)
+            return self._start_screen_locked(verbose=verbose)
 
     def control_client_panel(self, action: str, verbose: bool = True) -> tuple[bool, str]:
         errors = validate_config(self.config, require_client=True)
@@ -241,37 +289,40 @@ class SidecarController:
         height: int | None = None,
         fps: int | None = None,
     ) -> tuple[bool, str]:
-        errors = validate_config(self.config, require_client=False)
-        if errors:
-            return False, "; ".join(errors)
+        with self._lifecycle_lock():
+            errors = validate_config(self.config, require_client=False)
+            if errors:
+                return False, "; ".join(errors)
 
-        backend = self.get_backend()
-        if backend is None or not backend.is_available():
-            return False, self._backend_error_message(backend)
+            backend = self.get_backend()
+            if backend is None or not backend.is_available():
+                return False, self._backend_error_message(backend)
 
-        eff_w = width if width and width > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_WIDTH"))
-        eff_h = height if height and height > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_HEIGHT"))
-        eff_fps = fps if fps and fps > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_FPS"))
+            eff_w = width if width and width > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_WIDTH"))
+            eff_h = (
+                height if height and height > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_HEIGHT"))
+            )
+            eff_fps = fps if fps and fps > 0 else _parse_pos_int(os.environ.get("SUNSHINE_CLIENT_FPS"))
 
-        resolution = str_field(self.config, "resolution", "1920x1080")
-        if eff_w and eff_h and 100 <= eff_w <= 16384 and 100 <= eff_h <= 16384:
-            resolution = f"{eff_w}x{eff_h}"
-        refresh_rate = (
-            eff_fps if eff_fps and 1 <= eff_fps <= 480 else int(self.config.get("refresh_rate", 60))
-        )
-        scale = float(self.config.get("scale", 1.0))
+            resolution = str_field(self.config, "resolution", "1920x1080")
+            if eff_w and eff_h and 100 <= eff_w <= 16384 and 100 <= eff_h <= 16384:
+                resolution = f"{eff_w}x{eff_h}"
+            refresh_rate = (
+                eff_fps if eff_fps and 1 <= eff_fps <= 480 else int(self.config.get("refresh_rate", 60))
+            )
+            scale = float(self.config.get("scale", 1.0))
 
-        disabled = [
-            o.name
-            for o in backend.list_outputs()
-            if o.name != backend.virtual_output_name() and not o.enabled
-        ]
-        if not backend.is_active():
-            ok, msg = backend.create_virtual(resolution, refresh_rate, scale)
-            if not ok:
-                return False, msg
-        backend.arrange(disabled)
-        return True, f"Hook created virtual output {backend.virtual_output_name()} ({resolution})."
+            disabled = [
+                o.name
+                for o in backend.list_outputs()
+                if o.name != backend.virtual_output_name() and not o.enabled
+            ]
+            if not backend.is_active():
+                ok, msg = backend.create_virtual(resolution, refresh_rate, scale)
+                if not ok:
+                    return False, msg
+            backend.arrange(disabled)
+            return True, f"Hook created virtual output {backend.virtual_output_name()} ({resolution})."
 
     def apply_sunshine_input_policy(self, disable_input: bool) -> tuple[bool, str]:
         cfg = self.config
@@ -292,12 +343,13 @@ class SidecarController:
         return True, f"Sunshine client input set to {mode_desc} in {conf_path}. {restart_msg}"
 
     def hook_stop(self) -> tuple[bool, str]:
-        backend = self.get_backend()
-        if backend is None or not backend.is_available():
-            return False, self._backend_error_message(backend)
-        ok, msg = backend.destroy_virtual()
-        backend.arrange([])
-        return ok, msg
+        with self._lifecycle_lock():
+            backend = self.get_backend()
+            if backend is None or not backend.is_available():
+                return False, self._backend_error_message(backend)
+            ok, msg = backend.destroy_virtual()
+            backend.arrange([])
+            return ok, msg
 
     def get_status(self) -> dict[str, Any]:
         cfg = self.config
@@ -320,11 +372,16 @@ class SidecarController:
                         actual_resolution = f"{lw}x{lh}"
                     actual_pos = (o.x, o.y)
                     continue
+                pw, ph = logical_size(o)
                 physical_displays.append({
                     "name": o.name,
                     "connected": o.connected,
                     "enabled": o.enabled,
                     "priority": o.priority,
+                    "x": o.x,
+                    "y": o.y,
+                    "width": pw,
+                    "height": ph,
                 })
 
         captured_output = detect_sunshine_captured_output(known_outputs) if virtual_active else None
@@ -339,6 +396,22 @@ class SidecarController:
         target_mismatch = False
         if exec_target and client_info.get("online"):
             target_mismatch = not host_target_matches_local(exec_target)
+
+        raw_svc = str(client_info.get("raw_service_state", "")).strip()
+        ml_err = str(client_info.get("moonlight_error", "")).strip()
+        ml_streaming = bool(client_info.get("moonlight_streaming", False))
+        panel_off = client_info.get("panel_is_off")
+        client_service_failed = bool(
+            client_info["mode"] == "ssh-systemd"
+            and client_info.get("online")
+            and raw_svc == "failed"
+        )
+        panel_blanked_while_streaming = bool(
+            client_info["mode"] == "ssh-systemd"
+            and client_info.get("online")
+            and (ml_streaming or raw_svc == "active")
+            and panel_off is True
+        )
 
         return {
             "host_name": host_name,
@@ -359,8 +432,12 @@ class SidecarController:
             "client_service": client_info.get("client_service", ""),
             "client_online": bool(client_info.get("online", False)),
             "service_state": client_info.get("service_state", "unknown"),
-            "moonlight_streaming": bool(client_info.get("moonlight_streaming", False)),
+            "raw_service_state": raw_svc,
+            "moonlight_streaming": ml_streaming,
             "moonlight_sockets": client_info.get("moonlight_sockets", "0"),
+            "moonlight_error": ml_err,
+            "client_service_failed": client_service_failed,
+            "panel_blanked_while_streaming": panel_blanked_while_streaming,
             "exec_target": exec_target,
             "target_mismatch": target_mismatch,
             "sudo_ok": client_info.get("sudo_ok", "unknown"),
@@ -371,7 +448,7 @@ class SidecarController:
             "drm_dpms": client_info.get("drm_dpms", "unknown"),
             "backlight_device": client_info.get("backlight_device", "none"),
             "backlight_power": client_info.get("backlight_power", "unknown"),
-            "panel_is_off": client_info.get("panel_is_off"),
+            "panel_is_off": panel_off,
         }
 
     def format_status_text(self, status: dict[str, Any]) -> str:
@@ -427,6 +504,11 @@ class SidecarController:
                 lines.append("SSH Connection  : ONLINE")
                 lines.append(f"Service         : {status['client_service']} ({status['service_state']})")
                 lines.append(f"Client Display  : {status['display_state']}")
+                if status.get("panel_blanked_while_streaming"):
+                    lines.append(
+                        "Warning         : Client panel appears blanked while stream is active. "
+                        "Run 'linux-sidecar panel on' to wake it."
+                    )
                 if status.get("target_mismatch"):
                     lines.append(
                         f"Warning         : Client unit targets '{status['exec_target']}', "

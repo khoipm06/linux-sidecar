@@ -86,10 +86,13 @@ def format_display_state(remote: dict[str, str]) -> str:
 def infer_panel_is_off(remote: dict[str, str]) -> bool | None:
     drm_status = remote.get("drm_status", "unknown")
     drm_enabled = remote.get("drm_enabled", "unknown")
+    drm_dpms = remote.get("drm_dpms", "unknown")
     bl_power = remote.get("backlight_power", "unknown")
     if drm_status not in ("unknown", "") and drm_status != "connected":
         return True
     if drm_enabled not in ("unknown", "") and drm_enabled != "enabled":
+        return True
+    if drm_dpms not in ("unknown", "") and drm_dpms.lower() != "on":
         return True
     if bl_power not in ("unknown", "") and bl_power != "0":
         return True
@@ -100,6 +103,9 @@ def infer_panel_is_off(remote: dict[str, str]) -> bool | None:
 
 def format_service_state(remote: dict[str, str]) -> str:
     svc = remote.get("service_state", "unknown")
+    err = remote.get("moonlight_error", "")
+    if svc == "failed":
+        return f"failed ({err})" if err else "failed"
     if svc != "active":
         return svc
     try:
@@ -107,7 +113,6 @@ def format_service_state(remote: dict[str, str]) -> str:
     except ValueError:
         sockets = 0
     streaming = remote.get("moonlight_streaming", "0") == "1"
-    err = remote.get("moonlight_error", "")
     if streaming and sockets > 0:
         return f"active (streaming, {sockets} sockets)"
     if err:
@@ -149,10 +154,66 @@ class SshSystemdClientAdapter(ClientAdapter):
         host = str_field(self.config, "client_host")
         if not host:
             return False, "client_host is required when client_mode is 'ssh-systemd'."
-        ok, err = self._run_service_action("start")
-        if ok:
-            return True, f"Started {str_field(self.config, 'client_service', 'moonlight.service')} on {host}."
-        return False, f"Failed to start {str_field(self.config, 'client_service')} on {host}: {err}"
+        service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
+        prefix = "sudo -n " if self.config.get("use_sudo", True) else ""
+        q_svc = shlex.quote(service)
+        err_regex = (
+            "invalid ELF header|error while loading shared libraries|"
+            "Failed to connect|Connection refused|timed out|No connected display|"
+            "Could not|Permission denied|EGL.*fail|KMS.*fail"
+        )
+        start_script = (
+            f"{prefix}systemctl start {q_svc} || exit $?; "
+            "i=0; "
+            "while [ $i -lt 6 ]; do "
+            f'act=$(systemctl show -p ActiveState --value {q_svc} 2>/dev/null || true); '
+            f'sub=$(systemctl show -p SubState --value {q_svc} 2>/dev/null || true); '
+            '[ -z "$act" ] && exit 0; '
+            'if [ "$act" = "failed" ] || [ "$act" = "inactive" ]; then '
+            f'res=$(systemctl show -p Result --value {q_svc} 2>/dev/null || true); '
+            f'code=$(systemctl show -p ExecMainStatus --value {q_svc} 2>/dev/null || true); '
+            f'inv=$(systemctl show -p InvocationID --value {q_svc} 2>/dev/null || true); '
+            'jerr=""; '
+            'if command -v journalctl >/dev/null 2>&1; then '
+            'if [ -n "$inv" ]; then '
+            'jlog=$(journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager 2>/dev/null | tail -n 40 || true); '
+            'else '
+            f'jlog=$(journalctl -u {q_svc} --no-pager -n 20 2>/dev/null || true); '
+            'fi; '
+            f'jerr=$(printf "%s\\n" "$jlog" | grep -iE "{err_regex}" | tail -n 1 '
+            '| sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
+            'fi; '
+            'if [ -n "$jerr" ]; then printf "%s\\n" "$jerr" >&2; '
+            'elif [ -n "$res" ] && [ "$res" != "success" ]; then '
+            'printf "unit %s (%s, status %s)\\n" "$act" "$res" "${code:-?}" >&2; '
+            'else printf "unit exited immediately (%s)\\n" "$act" >&2; fi; '
+            'exit 1; fi; '
+            'if [ "$act" = "active" ] && [ "$sub" = "running" ]; then '
+            'if command -v journalctl >/dev/null 2>&1; then '
+            f'inv=$(systemctl show -p InvocationID --value {q_svc} 2>/dev/null || true); '
+            'if [ -n "$inv" ] && journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager 2>/dev/null '
+            '| grep -qE "Decoded frame|EGLRenderer|KMSDRM|Received first audio packet"; then '
+            'exit 0; fi; fi; fi; '
+            'sleep 0.3; i=$((i + 1)); done; exit 0'
+        )
+        timeout = int(self.config.get("ssh_timeout_sec", 3))
+        ssh_cmd = build_ssh_base_cmd(self.config) + [f"sh -c {shlex.quote(start_script)}"]
+        try:
+            res = subprocess.run(
+                ssh_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout + 15,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"Failed to start {service} on {host}: SSH command timed out."
+        except OSError as exc:
+            return False, f"Failed to start {service} on {host}: {exc}"
+
+        if res.returncode == 0:
+            return True, f"Started {service} on {host}."
+        err = res.stderr.strip() or f"ssh exited with status {res.returncode}"
+        return False, f"Failed to start {service} on {host}: {err}"
 
     def stop(self) -> tuple[bool, str]:
         host = str_field(self.config, "client_host")
@@ -211,11 +272,17 @@ class SshSystemdClientAdapter(ClientAdapter):
             if backlight_pref == "auto":
                 bl_snippet = (
                     'bl_dev=none; bl_pow=unknown; '
+                    'if [ -x /usr/local/bin/sidecar-screen ]; then '
+                    'ss_out=$(/usr/local/bin/sidecar-screen status 2>/dev/null || true); '
+                    'bl_dev=$(printf "%s\\n" "$ss_out" | awk -F= "/^backlight=/{print \\$2; exit}"); '
+                    'bl_pow=$(printf "%s\\n" "$ss_out" | awk -F= "/^bl_power=/{print \\$2; exit}"); '
+                    'fi; '
+                    'if [ -z "$bl_dev" ] || [ "$bl_dev" = "none" ]; then bl_dev=none; bl_pow=unknown; '
                     'for d in /sys/class/backlight/*; do '
                     'if [ -r "$d/bl_power" ]; then '
                     'bl_dev=$(basename "$d"); '
                     'bl_pow=$(cat "$d/bl_power" 2>/dev/null || echo unknown); break; fi; '
-                    'done'
+                    'done; fi'
                 )
             else:
                 quoted_bl = shlex.quote(backlight_pref)
@@ -226,6 +293,14 @@ class SshSystemdClientAdapter(ClientAdapter):
 
             drm_snippet = (
                 'drm_conn=none; drm_st=unknown; drm_en=unknown; drm_dpms=unknown; drm_c=""; '
+                'if [ -n "${ss_out:-}" ]; then '
+                'drm_conn=$(printf "%s\\n" "$ss_out" | awk -F= "/^connector=/{print \\$2; exit}"); '
+                'drm_st=$(printf "%s\\n" "$ss_out" | awk -F= "/^drm_status=/{print \\$2; exit}"); '
+                'drm_en=$(printf "%s\\n" "$ss_out" | awk -F= "/^drm_enabled=/{print \\$2; exit}"); '
+                'drm_dpms=$(printf "%s\\n" "$ss_out" | awk -F= "/^drm_dpms=/{print \\$2; exit}"); '
+                'fi; '
+                'if [ -z "$drm_conn" ] || [ "$drm_conn" = "none" ]; then '
+                'drm_conn=none; drm_st=unknown; drm_en=unknown; drm_dpms=unknown; '
                 'if [ -r /run/linux-sidecar/drm_connector ]; then '
                 'saved_c=$(cat /run/linux-sidecar/drm_connector 2>/dev/null || true); '
                 'case "$saved_c" in ""|*/*) ;; *) '
@@ -249,10 +324,18 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'drm_st=$(cat "$drm_c/status" 2>/dev/null || echo unknown); '
                 'drm_en=$(cat "$drm_c/enabled" 2>/dev/null || echo unknown); '
                 'drm_dpms=$(cat "$drm_c/dpms" 2>/dev/null || echo unknown); '
-                'fi'
+                'fi; fi; '
+                'if [ "$drm_dpms" = "unknown" ] || [ -z "$drm_dpms" ]; then '
+                'if [ "$drm_conn" != "none" ] && [ -r "/sys/class/drm/$drm_conn/dpms" ]; then '
+                'drm_dpms=$(cat "/sys/class/drm/$drm_conn/dpms" 2>/dev/null || echo unknown); fi; fi'
             )
 
             q_svc = shlex.quote(service)
+            err_regex = (
+                "invalid ELF header|error while loading shared libraries|"
+                "Failed to connect|Connection refused|timed out|No connected display|"
+                "Could not|Permission denied|EGL.*fail|KMS.*fail"
+            )
             sudo_check = (
                 f'if sudo -n systemctl is-active {q_svc} >/dev/null 2>&1 || '
                 f'sudo -n systemctl is-active {q_svc} 2>/dev/null | grep -qE "^(active|inactive|failed)$"; '
@@ -268,17 +351,26 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'socks=$(ss -tunap 2>/dev/null | grep -c "moonlight" || true); '
                 'fi; '
                 'ml_stream=0; ml_err=""; '
-                'if [ "$svc" = "active" ] && command -v journalctl >/dev/null 2>&1; then '
+                'if [ "$svc" = "active" ] || [ "$svc" = "failed" ]; then '
+                'if command -v journalctl >/dev/null 2>&1; then '
                 f'inv=$(systemctl show -p InvocationID --value {q_svc} 2>/dev/null || true); '
                 'if [ -n "$inv" ]; then '
                 'jlog=$(journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager 2>/dev/null '
                 '| tail -n 60 || true); '
-                'if printf "%s\\n" "$jlog" | '
+                'else '
+                f'jlog=$(journalctl -u {q_svc} --no-pager -n 30 2>/dev/null || true); '
+                'fi; '
+                'if [ "$svc" = "active" ] && printf "%s\\n" "$jlog" | '
                 'grep -qE "Decoded frame|EGLRenderer|KMSDRM|Received first audio packet"; then '
                 'ml_stream=1; fi; '
                 'ml_err=$(printf "%s\\n" "$jlog" | '
-                'grep -iE "Failed to connect|Connection refused|timed out|No connected display" | '
+                f'grep -iE "{err_regex}" | '
                 'tail -n 1 | sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
+                'fi; '
+                'if [ "$svc" = "failed" ] && [ -z "$ml_err" ]; then '
+                f'f_res=$(systemctl show -p Result --value {q_svc} 2>/dev/null || true); '
+                f'f_code=$(systemctl show -p ExecMainStatus --value {q_svc} 2>/dev/null || true); '
+                '[ -n "$f_res" ] && ml_err="${f_res} (status ${f_code:-?})"; '
                 'fi; '
                 'fi; '
                 f'{sudo_check}'

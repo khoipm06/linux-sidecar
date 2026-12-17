@@ -142,6 +142,9 @@ class ClientConfig:
     screen_toggle_debounce: float = 2.0
     input_dir: pathlib.Path = pathlib.Path("/dev/input")
     fb_blank_delay: float = 0.05
+    stream_service: str = "moonlight.service"
+    stream_stop_panel: str = "off"
+    systemd_units_dir: pathlib.Path = pathlib.Path("/run/systemd/units")
 
 
 def parse_conf_file(path: pathlib.Path) -> dict[str, str]:
@@ -207,6 +210,15 @@ def load_client_config(conf_path: pathlib.Path | None = None) -> ClientConfig:
     if mode not in ("drm", "backlight", "none"):
         mode = "drm"
 
+    stop_panel = get_val("STREAM_STOP_PANEL", "off").strip().lower()
+    if stop_panel not in ("off", "restore", "keep"):
+        stop_panel = "off"
+
+    stream_service = (
+        os.environ.get("SIDECAR_STREAM_SERVICE")
+        or get_val("STREAM_SERVICE", "moonlight.service")
+    ).strip() or "moonlight.service"
+
     return ClientConfig(
         sysfs_root=pathlib.Path(get_val("SYSFS_ROOT", "/sys") or "/sys"),
         state_dir=pathlib.Path(get_val("STATE_DIR", "/run/linux-sidecar") or "/run/linux-sidecar"),
@@ -223,6 +235,11 @@ def load_client_config(conf_path: pathlib.Path | None = None) -> ClientConfig:
         screen_toggle_debounce=_parse_float(get_val("SCREEN_TOGGLE_DEBOUNCE", "2.0"), 2.0, minimum=0.0),
         input_dir=pathlib.Path(get_val("INPUT_DIR", "/dev/input") or "/dev/input"),
         fb_blank_delay=_parse_float(get_val("FB_BLANK_DELAY", "0.05"), 0.05, minimum=0.0),
+        stream_service=stream_service,
+        stream_stop_panel=stop_panel,
+        systemd_units_dir=pathlib.Path(
+            get_val("SYSTEMD_UNITS_DIR", "/run/systemd/units") or "/run/systemd/units"
+        ),
     )
 
 
@@ -332,6 +349,42 @@ def _parse_uint_decimal(raw: str) -> int | None:
     return int(stripped, 10)
 
 
+def _get_stream_phase(cfg: ClientConfig) -> str:
+    """Return 'pre_stream', 'live', 'post_stop', or 'stopped' for cfg.stream_service."""
+    if not cfg.stream_service:
+        return "stopped"
+    invocation_link = cfg.systemd_units_dir / f"invocation:{cfg.stream_service}"
+    if not invocation_link.is_symlink() and not invocation_link.exists():
+        return "stopped"
+    if not shutil.which("systemctl"):
+        return "stopped"
+    try:
+        res = subprocess.run(
+            ["systemctl", "show", "-p", "ActiveState", "-p", "SubState", cfg.stream_service],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "stopped"
+    if res.returncode != 0:
+        return "stopped"
+    props: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    active = props.get("ActiveState", "")
+    sub = props.get("SubState", "")
+    if active == "activating" and sub == "start-pre":
+        return "pre_stream"
+    if active == "deactivating" and sub == "stop-post":
+        return "post_stop"
+    if active in ("active", "activating", "deactivating"):
+        return "live"
+    return "stopped"
+
+
 def is_screen_off(cfg: ClientConfig) -> bool:
     drm_dir = find_drm_connector(cfg, prefer_saved=True)
     if drm_dir is not None:
@@ -341,6 +394,11 @@ def is_screen_off(cfg: ClientConfig) -> bool:
         enabled_path = drm_dir / "enabled"
         if enabled_path.is_file() and _read_text(enabled_path) != "enabled":
             return True
+        dpms_path = drm_dir / "dpms"
+        if dpms_path.is_file():
+            dpms_val = _read_text(dpms_path).lower()
+            if dpms_val and dpms_val != "on":
+                return True
 
     bl_dir = find_backlight(cfg)
     if bl_dir is not None:
@@ -398,9 +456,14 @@ def _restore_backlight_unlocked(cfg: ClientConfig, bl_dir: pathlib.Path) -> None
     target_b: int | None = None
 
     if cfg.restore_brightness == "auto":
-        saved = _parse_uint_decimal(_read_text(cfg.state_dir / "brightness"))
+        saved_file = cfg.state_dir / "brightness"
+        saved = _parse_uint_decimal(_read_text(saved_file))
         if saved is not None and saved > 0:
             target_b = clamp_brightness(saved, max_b)
+            try:
+                saved_file.unlink(missing_ok=True)
+            except OSError:
+                pass
         elif max_b > 0:
             cur_b = _parse_uint_decimal(_read_text(brightness_path))
             if cur_b is None or cur_b == 0:
@@ -428,46 +491,101 @@ def _wait_for_value(path: pathlib.Path, expected: str, attempts: int, interval: 
     return _read_text(path) == expected
 
 
-def _screen_on_unlocked(cfg: ClientConfig) -> int:
+def _drm_needs_fb_unblank(drm_dir: pathlib.Path) -> bool:
+    enabled_path = drm_dir / "enabled"
+    if enabled_path.is_file() and _read_text(enabled_path) != "enabled":
+        return True
+    dpms_path = drm_dir / "dpms"
+    if dpms_path.is_file():
+        dpms_val = _read_text(dpms_path).lower()
+        if dpms_val and dpms_val != "on":
+            return True
+    return False
+
+
+def _screen_on_unlocked(cfg: ClientConfig, prepare_stream: bool = False) -> int:
     if cfg.screen_off_mode == "none":
         return 0
+
+    stream_phase = "pre_stream" if prepare_stream else _get_stream_phase(cfg)
+    if stream_phase == "pre_stream" and cfg.stream_stop_panel == "restore":
+        try:
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "pre_stream_panel").write_text(
+                "off\n" if is_screen_off(cfg) else "on\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
     drm_dir = find_drm_connector(cfg, prefer_saved=True)
     saved_connector_file = cfg.state_dir / "drm_connector"
     if drm_dir is not None:
         status_path = drm_dir / "status"
         cur_status = _read_text(status_path)
-        did_detect = False
-        if cur_status != "connected" or saved_connector_file.exists():
-            if _write_text(status_path, "detect\n"):
-                did_detect = True
-                try:
-                    saved_connector_file.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
         enabled_path = drm_dir / "enabled"
-        if cfg.wait_for_connect:
-            if enabled_path.is_file():
-                if did_detect and _read_text(enabled_path) != "enabled":
-                    # Avoid probing status while kernel output_poll_execute acquires
-                    # mode_config.mutex; wait directly for the CRTC commit first.
-                    _wait_for_value(enabled_path, "enabled", attempts=18, interval=0.1)
-                if _read_text(enabled_path) != "enabled" and _read_text(status_path) == "connected":
-                    # If output_poll_execute lost its mutex_trylock during status_store and
-                    # deferred hotplug polling, space off -> detect so the off worker completes
-                    # before the reprobe triggers a fresh hotplug commit.
-                    for _ in range(3):
-                        _write_text(status_path, "off\n")
-                        time.sleep(1.0)
-                        if _write_text(status_path, "detect\n"):
-                            if _wait_for_value(enabled_path, "enabled", attempts=22, interval=0.1):
-                                break
-            elif did_detect:
-                _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
 
-        if enabled_path.is_file() and _read_text(enabled_path) != "enabled":
-            cycle_fb_blank(cfg)
+        if stream_phase == "live":
+            # Moonlight owns DRM master: never force status=off or cycle fb0/blank.
+            try:
+                saved_connector_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if cur_status != "connected":
+                if _write_text(status_path, "detect\n") and cfg.wait_for_connect:
+                    _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
+        elif stream_phase == "pre_stream":
+            # Moonlight EGLFS sets its own CRTC mode; only ensure the connector is
+            # connected with modes and fb0 is not blanked so hotplug work does not race KMS.
+            modes_path = drm_dir / "modes"
+            modes_empty = modes_path.is_file() and not _read_text(modes_path)
+            try:
+                saved_connector_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if cur_status != "connected" or modes_empty:
+                if _write_text(status_path, "detect\n") and cfg.wait_for_connect:
+                    if not _wait_for_value(status_path, "connected", attempts=20, interval=0.1):
+                        _write_text(status_path, "off\n")
+                        time.sleep(0.5)
+                        if _write_text(status_path, "detect\n"):
+                            _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
+            fb_blank = find_fb_blank(cfg)
+            if fb_blank is not None and _read_text(fb_blank) not in ("", "0"):
+                _write_text(fb_blank, "0\n")
+        else:
+            did_detect = False
+            if cur_status != "connected" or saved_connector_file.exists():
+                if _write_text(status_path, "detect\n"):
+                    did_detect = True
+                    try:
+                        saved_connector_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+            if cfg.wait_for_connect:
+                if enabled_path.is_file():
+                    if did_detect and _read_text(enabled_path) != "enabled":
+                        # Avoid probing status while kernel output_poll_execute acquires
+                        # mode_config.mutex; wait directly for the CRTC commit first.
+                        _wait_for_value(enabled_path, "enabled", attempts=18, interval=0.1)
+                    if not did_detect and _drm_needs_fb_unblank(drm_dir):
+                        cycle_fb_blank(cfg)
+                    if _read_text(enabled_path) != "enabled" and _read_text(status_path) == "connected":
+                        # If output_poll_execute lost its mutex_trylock during status_store and
+                        # deferred hotplug polling, space off -> detect so the off worker completes
+                        # before the reprobe triggers a fresh hotplug commit.
+                        for _ in range(3):
+                            _write_text(status_path, "off\n")
+                            time.sleep(1.0)
+                            if _write_text(status_path, "detect\n"):
+                                if _wait_for_value(enabled_path, "enabled", attempts=22, interval=0.1):
+                                    break
+                elif did_detect:
+                    _wait_for_value(status_path, "connected", attempts=20, interval=0.1)
+
+            if _drm_needs_fb_unblank(drm_dir):
+                cycle_fb_blank(cfg)
 
     bl_dir = find_backlight(cfg)
     if bl_dir is not None:
@@ -475,16 +593,30 @@ def _screen_on_unlocked(cfg: ClientConfig) -> int:
     return 0
 
 
-def _screen_off_unlocked(cfg: ClientConfig, restore_tty: bool = False) -> int:
-    bl_dir = find_backlight(cfg) if cfg.screen_off_mode != "none" else None
-    if bl_dir is not None:
-        cur_b = _parse_uint_decimal(_read_text(bl_dir / "brightness"))
-        if cur_b is not None and cur_b > 0:
+def _reset_vt_text_mode(tty_device: str) -> None:
+    """Reset VT from KD_GRAPHICS back to KD_TEXT (KDSETMODE = 0x4B3A, KD_TEXT = 0)."""
+    fd: int | None = None
+    try:
+        fd = os.open(tty_device, os.O_RDWR | os.O_NOCTTY)
+        fcntl.ioctl(fd, 0x4B3A, 0)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
             try:
-                cfg.state_dir.mkdir(parents=True, exist_ok=True)
-                (cfg.state_dir / "brightness").write_text(f"{cur_b}\n", encoding="utf-8")
+                os.close(fd)
             except OSError:
                 pass
+
+
+def _screen_off_unlocked(cfg: ClientConfig, restore_tty: bool = False) -> int:
+    stream_phase = _get_stream_phase(cfg)
+    if not restore_tty and stream_phase in ("pre_stream", "live"):
+        print(
+            f"Refusing to power off local panel while {cfg.stream_service} is active.",
+            file=sys.stderr,
+        )
+        return 1
 
     if restore_tty:
         try:
@@ -492,6 +624,8 @@ def _screen_off_unlocked(cfg: ClientConfig, restore_tty: bool = False) -> int:
             is_char = stat.S_ISCHR(st.st_mode)
         except OSError:
             is_char = False
+        if is_char:
+            _reset_vt_text_mode(cfg.tty_device)
         if is_char and shutil.which("kbd_mode"):
             try:
                 subprocess.run(
@@ -516,6 +650,37 @@ def _screen_off_unlocked(cfg: ClientConfig, restore_tty: bool = False) -> int:
                 except (OSError, subprocess.TimeoutExpired):
                     pass
 
+        pre_panel_file = cfg.state_dir / "pre_stream_panel"
+        pre_panel = _read_text(pre_panel_file)
+        try:
+            pre_panel_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        service_result = os.environ.get("SERVICE_RESULT", "").strip()
+        if service_result and service_result != "success":
+            # Stream crashed or failed to start: restore the TTY console and keep the panel on.
+            if cfg.screen_off_mode != "none" and is_screen_off(cfg):
+                _screen_on_unlocked(cfg, prepare_stream=False)
+            return 0
+        if service_result == "success":
+            if cfg.stream_stop_panel == "keep" or (
+                cfg.stream_stop_panel == "restore" and pre_panel == "on"
+            ):
+                if cfg.screen_off_mode != "none" and is_screen_off(cfg):
+                    _screen_on_unlocked(cfg, prepare_stream=False)
+                return 0
+
+    bl_dir = find_backlight(cfg) if cfg.screen_off_mode != "none" else None
+    if bl_dir is not None:
+        cur_b = _parse_uint_decimal(_read_text(bl_dir / "brightness"))
+        if cur_b is not None and cur_b > 0:
+            try:
+                cfg.state_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.state_dir / "brightness").write_text(f"{cur_b}\n", encoding="utf-8")
+            except OSError:
+                pass
+
     if cfg.screen_off_mode == "none":
         return 0
 
@@ -534,9 +699,9 @@ def _screen_off_unlocked(cfg: ClientConfig, restore_tty: bool = False) -> int:
     return 0
 
 
-def screen_on(cfg: ClientConfig) -> int:
+def screen_on(cfg: ClientConfig, prepare_stream: bool = False) -> int:
     with _screen_lock(cfg.state_dir):
-        return _screen_on_unlocked(cfg)
+        return _screen_on_unlocked(cfg, prepare_stream=prepare_stream)
 
 
 def screen_off(cfg: ClientConfig, restore_tty: bool = False) -> int:
@@ -548,14 +713,21 @@ def toggle_screen(cfg: ClientConfig) -> str:
     with _screen_lock(cfg.state_dir):
         if cfg.screen_off_mode == "none":
             return "noop"
+        stream_phase = _get_stream_phase(cfg)
         if is_screen_off(cfg):
             _screen_on_unlocked(cfg)
-            if is_screen_off(cfg):
+            if is_screen_off(cfg) and stream_phase == "stopped":
                 cycle_fb_blank(cfg)
                 bl_dir = find_backlight(cfg)
                 if bl_dir is not None and (bl_dir / "bl_power").is_file():
                     _write_text(bl_dir / "bl_power", "0\n")
             return "on"
+        if stream_phase in ("pre_stream", "live"):
+            print(
+                f"Refusing to power off local panel while {cfg.stream_service} is active.",
+                file=sys.stderr,
+            )
+            return "locked"
         _screen_off_unlocked(cfg, restore_tty=False)
         return "off"
 
@@ -567,15 +739,19 @@ def format_status(cfg: ClientConfig) -> str:
     connector = drm_dir.name if drm_dir is not None else "none"
     drm_status = _read_text(drm_dir / "status") if drm_dir is not None else "unknown"
     drm_enabled = _read_text(drm_dir / "enabled") if drm_dir is not None else "unknown"
+    drm_dpms = _read_text(drm_dir / "dpms") if drm_dir is not None else "unknown"
     bl_name = bl_dir.name if bl_dir is not None else "none"
     bl_power = _read_text(bl_dir / "bl_power") if bl_dir is not None else "unknown"
+    stream_phase = _get_stream_phase(cfg)
     return (
         f"state={state}\n"
         f"connector={connector}\n"
         f"drm_status={drm_status or 'unknown'}\n"
         f"drm_enabled={drm_enabled or 'unknown'}\n"
+        f"drm_dpms={drm_dpms or 'unknown'}\n"
         f"backlight={bl_name}\n"
-        f"bl_power={bl_power or 'unknown'}"
+        f"bl_power={bl_power or 'unknown'}\n"
+        f"stream_phase={stream_phase}"
     )
 
 
@@ -747,13 +923,17 @@ def run_boot_screen_off_once(cfg: ClientConfig) -> bool:
     sentinel = cfg.state_dir / "boot_screen_off_done"
     if sentinel.exists():
         return False
-    screen_off(cfg, restore_tty=False)
-    try:
-        cfg.state_dir.mkdir(parents=True, exist_ok=True)
-        sentinel.write_text("1\n", encoding="utf-8")
-    except OSError:
-        pass
-    return True
+    did_off = False
+    with _screen_lock(cfg.state_dir):
+        if _get_stream_phase(cfg) == "stopped":
+            _screen_off_unlocked(cfg, restore_tty=False)
+            did_off = True
+        try:
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            sentinel.write_text("1\n", encoding="utf-8")
+        except OSError:
+            pass
+    return did_off
 
 
 def watch_loop(cfg: ClientConfig, once: bool = False) -> int:
@@ -849,7 +1029,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", type=pathlib.Path, default=None, help="Override client config path.")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("on", help="Power on the local display panel.")
+    on_p = sub.add_parser("on", help="Power on the local display panel.")
+    on_p.add_argument(
+        "--prepare-stream",
+        action="store_true",
+        help="Prepare DRM connector and backlight before launching Moonlight EGLFS.",
+    )
     off_p = sub.add_parser("off", help="Power off the local display panel.")
     off_p.add_argument(
         "--restore-tty",
@@ -871,12 +1056,12 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = load_client_config(args.config)
     if args.command == "on":
-        return screen_on(cfg)
+        return screen_on(cfg, prepare_stream=args.prepare_stream)
     if args.command == "off":
         return screen_off(cfg, restore_tty=args.restore_tty)
     if args.command == "toggle":
-        toggle_screen(cfg)
-        return 0
+        result = toggle_screen(cfg)
+        return 1 if result == "locked" else 0
     if args.command == "status":
         print(format_status(cfg))
         return 0

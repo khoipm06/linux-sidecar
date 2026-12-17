@@ -74,6 +74,7 @@ class SidecarTray:
 
         self.is_busy = False
         self.is_refreshing = False
+        self._panel_action = "toggle"
         self._window: Any = None
         self._poll_timer_id: int | None = None
         self._poll_interval: int = self._parse_poll_interval(self.controller.config)
@@ -204,6 +205,7 @@ class SidecarTray:
         if self.is_busy:
             return
         self.is_busy = True
+        action = self._panel_action
         self.item_panel_toggle.set_label("Client Panel (DRM): Updating...")
         self.item_panel_toggle.set_sensitive(False)
 
@@ -211,7 +213,7 @@ class SidecarTray:
             try:
                 with self._config_lock:
                     self.controller.reload_config()
-                    success, msg = self.controller.control_client_panel("toggle", verbose=False)
+                    success, msg = self.controller.control_client_panel(action, verbose=False)
             except Exception as exc:
                 success = False
                 msg = str(exc) or "Unexpected error toggling client panel."
@@ -324,13 +326,33 @@ class SidecarTray:
                 label += f" [target mismatch: {st.get('exec_target')}]"
             self.item_client.set_label(label)
             panel_off = st.get("panel_is_off")
-            if panel_off is True:
+            raw_svc = str(st.get("raw_service_state", ""))
+            stream_live = bool(
+                st.get("moonlight_streaming")
+                or raw_svc in ("active", "activating")
+                or str(st.get("service_state", "")).startswith("active")
+            )
+            if stream_live:
+                if panel_off is True:
+                    self._panel_action = "on"
+                    self.item_panel_toggle.set_label("Client Panel (DRM): Wake Panel")
+                    self.item_panel_toggle.set_sensitive(True)
+                else:
+                    self._panel_action = "on"
+                    self.item_panel_toggle.set_label("Client Panel (DRM): On (Streaming)")
+                    self.item_panel_toggle.set_sensitive(False)
+            elif panel_off is True:
+                self._panel_action = "toggle"
                 self.item_panel_toggle.set_label("Client Panel (DRM): Turn On")
+                self.item_panel_toggle.set_sensitive(True)
             elif panel_off is False:
+                self._panel_action = "toggle"
                 self.item_panel_toggle.set_label("Client Panel (DRM): Turn Off")
+                self.item_panel_toggle.set_sensitive(True)
             else:
+                self._panel_action = "toggle"
                 self.item_panel_toggle.set_label("Client Panel (DRM): Toggle")
-            self.item_panel_toggle.set_sensitive(True)
+                self.item_panel_toggle.set_sensitive(True)
         else:
             self.item_client.set_label(f"{st['client_name']} ({st['client_host']}): Offline")
             self.item_panel_toggle.set_label("Client Panel (DRM): Offline")

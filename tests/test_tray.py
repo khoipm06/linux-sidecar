@@ -154,6 +154,37 @@ class TrayTests(unittest.TestCase):
                 self.assertEqual(_FakeGLib.app_name, "Linux Sidecar")
                 self.assertFalse(tray.item_panel_toggle.sensitive)
 
+                # While streaming and panel is on, tray locks panel off action.
+                tray._apply_status({
+                    "host_name": "h", "display_backend": "kde-wayland",
+                    "virtual_output": "Virtual-1", "virtual_active": True,
+                    "resolution": "1920x1080", "refresh_rate": 60,
+                    "client_mode": "ssh-systemd", "client_name": "Client",
+                    "client_host": "192.0.2.50", "client_online": True,
+                    "service_state": "active (streaming, 3 sockets)",
+                    "raw_service_state": "active", "moonlight_streaming": True,
+                    "display_state": "ON", "panel_is_off": False,
+                }, send_notification=False)
+                self.assertFalse(tray.item_panel_toggle.sensitive)
+                self.assertIn("On (Streaming)", tray.item_panel_toggle.label)
+
+                # While streaming and panel is blanked, tray offers Wake Panel sending 'on'.
+                tray._apply_status({
+                    "host_name": "h", "display_backend": "kde-wayland",
+                    "virtual_output": "Virtual-1", "virtual_active": True,
+                    "resolution": "1920x1080", "refresh_rate": 60,
+                    "client_mode": "ssh-systemd", "client_name": "Client",
+                    "client_host": "192.0.2.50", "client_online": True,
+                    "service_state": "active (streaming, 3 sockets)",
+                    "raw_service_state": "active", "moonlight_streaming": True,
+                    "display_state": "BLANKED (DPMS off)", "panel_is_off": True,
+                }, send_notification=False)
+                self.assertTrue(tray.item_panel_toggle.sensitive)
+                self.assertIn("Wake Panel", tray.item_panel_toggle.label)
+
+                # Restore non-streaming status so toggle test exercises 'toggle' action.
+                tray._panel_action = "toggle"
+
                 with patch.object(
                     ctrl,
                     "control_client_panel",

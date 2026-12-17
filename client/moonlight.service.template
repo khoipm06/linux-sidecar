@@ -1,11 +1,11 @@
 [Unit]
 Description=Moonlight Direct KMS/EGLFS Kiosk
-After=network-online.target
+After=network-online.target getty@{{TTY_NAME}}.service sidecar-screen.service
 Wants=network-online.target
 Conflicts=getty@{{TTY_NAME}}.service
 
 [Service]
-Type=simple
+Type=exec
 User={{CLIENT_USER}}
 Group={{CLIENT_GROUP}}
 SupplementaryGroups={{SUPPLEMENTARY_GROUPS}}
@@ -16,11 +16,13 @@ StandardOutput=journal
 StandardError=journal
 Environment=XDG_RUNTIME_DIR=/run/user/{{CLIENT_UID}}
 Environment=QT_QPA_PLATFORM=eglfs
-Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1{{INPUT_ISOLATION_LINES}}
+Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
+Environment=SIDECAR_STREAM_SERVICE={{SERVICE_NAME}}{{INPUT_ISOLATION_LINES}}
 
-ExecStartPre=+/usr/local/bin/sidecar-screen on
+ExecStartPre=+/usr/local/bin/sidecar-screen on --prepare-stream
 ExecStart={{MOONLIGHT_BIN}} stream {{HOST_ADDRESS}} "{{APP_NAME}}" --quit-after
 ExecStopPost=+/usr/local/bin/sidecar-screen off --restore-tty
+TimeoutStopSec=5s
 Restart=no
 
 [Install]

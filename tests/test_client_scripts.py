@@ -269,6 +269,93 @@ class ClientScreenTests(unittest.TestCase):
                 [("status", "detect"), ("status", "off"), ("status", "detect"), ("bl_power", "0")],
             )
 
+    def test_stream_live_enforces_panel_on_and_non_destructive_wake(self) -> None:
+        mod = _load_sidecar_screen_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            paths = self._create_fake_sysfs(root, with_enabled=True, with_fb0=True)
+            cfg = mod.ClientConfig(
+                sysfs_root=paths["sysfs"],
+                state_dir=paths["state"],
+                screen_off_mode="drm",
+                wait_for_connect=True,
+                restore_getty=False,
+                tty_device="/dev/null",
+                fb_blank_delay=0.0,
+                boot_screen_off=True,
+            )
+            # While stream is live, off / toggle-off / boot-off must be refused without touching sysfs.
+            with patch.object(mod, "_get_stream_phase", return_value="live"):
+                self.assertEqual(mod.screen_off(cfg, restore_tty=False), 1)
+                self.assertEqual(mod.toggle_screen(cfg), "locked")
+                self.assertFalse(mod.run_boot_screen_off_once(cfg))
+                self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "connected")
+                self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "0")
+
+                # If backlight was somehow blanked mid-stream, screen_on wakes backlight ONLY
+                # and never writes status=off or cycles fb0/blank.
+                (paths["drm"] / "enabled").write_text("disabled\n", encoding="utf-8")
+                (paths["bl"] / "bl_power").write_text("4\n", encoding="utf-8")
+                writes: list[tuple[str, str]] = []
+                orig_write = mod._write_text
+
+                def rec(path: pathlib.Path, content: str) -> bool:
+                    writes.append((path.name, content.strip()))
+                    return orig_write(path, content)
+
+                with patch.object(mod, "_write_text", side_effect=rec):
+                    self.assertEqual(mod.screen_on(cfg), 0)
+                self.assertNotIn(("status", "off"), writes)
+                self.assertNotIn(("blank", "4"), writes)
+                self.assertIn(("bl_power", "0"), writes)
+
+    def test_prepare_stream_and_crash_safe_exec_stop_post(self) -> None:
+        mod = _load_sidecar_screen_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            paths = self._create_fake_sysfs(root, with_enabled=True, with_fb0=True)
+            (paths["drm"] / "status").write_text("disconnected\n", encoding="utf-8")
+            (paths["drm"] / "enabled").write_text("disabled\n", encoding="utf-8")
+            (paths["bl"] / "bl_power").write_text("4\n", encoding="utf-8")
+            (paths["fb0"] / "blank").write_text("4\n", encoding="utf-8")
+            cfg = mod.ClientConfig(
+                sysfs_root=paths["sysfs"],
+                state_dir=paths["state"],
+                screen_off_mode="drm",
+                wait_for_connect=False,
+                restore_getty=False,
+                tty_device="/dev/null",
+                fb_blank_delay=0.0,
+                stream_stop_panel="restore",
+            )
+            writes: list[tuple[str, str]] = []
+            orig_write = mod._write_text
+
+            def rec(path: pathlib.Path, content: str) -> bool:
+                writes.append((path.name, content.strip()))
+                return orig_write(path, content)
+
+            with patch.object(mod, "_write_text", side_effect=rec):
+                self.assertEqual(mod.screen_on(cfg, prepare_stream=True), 0)
+            # --prepare-stream must not cycle blank=4->0; only unblank 0 if non-zero.
+            self.assertNotIn(("blank", "4"), writes)
+            self.assertIn(("blank", "0"), writes)
+            self.assertIn(("bl_power", "0"), writes)
+            self.assertEqual((paths["state"] / "pre_stream_panel").read_text(encoding="utf-8").strip(), "off")
+
+            # Crash (SERVICE_RESULT=exit-code) must NOT blank panel during ExecStopPost.
+            (paths["drm"] / "status").write_text("connected\n", encoding="utf-8")
+            (paths["drm"] / "enabled").write_text("enabled\n", encoding="utf-8")
+            (paths["bl"] / "bl_power").write_text("0\n", encoding="utf-8")
+            with patch.dict(os.environ, {"SERVICE_RESULT": "exit-code"}):
+                self.assertEqual(mod.screen_off(cfg, restore_tty=True), 0)
+            self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "connected")
+            self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "0")
+
+            # DPMS off must be detected by is_screen_off.
+            (paths["drm"] / "dpms").write_text("Off\n", encoding="utf-8")
+            self.assertTrue(mod.is_screen_off(cfg))
+
     def test_status_and_config_file_loading(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
