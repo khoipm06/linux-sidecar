@@ -10,7 +10,7 @@ import sys
 import threading
 from typing import Any
 
-from linux_sidecar.config import VALID_POSITIONS, save_config, validate_config
+from linux_sidecar.config import save_config, validate_config
 from linux_sidecar.controller import SidecarController
 from linux_sidecar.icons import (
     configure_app_identity,
@@ -20,14 +20,6 @@ from linux_sidecar.icons import (
 from linux_sidecar.theme import sync_gtk_theme
 
 MAX_TRAY_LABEL = 36
-
-_LAYOUT_CHOICES: tuple[tuple[str, str], ...] = (
-    ("left", "Left"),
-    ("right", "Right"),
-    ("above", "Above"),
-    ("below", "Below"),
-)
-_LAYOUT_LABELS: dict[str, str] = dict(_LAYOUT_CHOICES)
 
 
 def truncate_tray_label(text: str, max_len: int = MAX_TRAY_LABEL) -> str:
@@ -154,15 +146,10 @@ class SidecarTray:
 
         self.is_busy = False
         self.is_refreshing = False
-        self._syncing_layout = False
-        self._current_position: str = str(self.controller.config.get("position", "right"))
-        if self._current_position not in VALID_POSITIONS:
-            self._current_position = "right"
         self._panel_action = "toggle"
         self._window: Any = None
         self._poll_timer_id: int | None = None
         self._poll_interval: int = self._parse_poll_interval(self.controller.config)
-        self.layout_items: dict[str, Any] = {}
         self.build_menu()
         self.refresh_status(send_notification=False)
 
@@ -221,43 +208,6 @@ class SidecarTray:
         if hasattr(item, "set_visible"):
             item.set_visible(visible)
 
-    def _build_layout_submenu(self) -> Any:
-        submenu = self.Gtk.Menu()
-        self.layout_items = {}
-        radio_cls = getattr(self.Gtk, "RadioMenuItem", None)
-        check_cls = getattr(self.Gtk, "CheckMenuItem", None)
-        group: list[Any] = []
-
-        for pos_id, label in _LAYOUT_CHOICES:
-            if radio_cls is not None and hasattr(radio_cls, "new_with_label"):
-                item = radio_cls.new_with_label(group, label)
-                group = item.get_group()
-            elif check_cls is not None:
-                item = check_cls(label=label)
-            else:
-                item = self.Gtk.MenuItem(label=label)
-            if hasattr(item, "set_active"):
-                item.set_active(pos_id == self._current_position)
-            sig = "toggled" if hasattr(item, "set_active") else "activate"
-            item.connect(sig, self._on_layout_selected, pos_id)
-            submenu.append(item)
-            self.layout_items[pos_id] = item
-        if hasattr(submenu, "show_all"):
-            submenu.show_all()
-        return submenu
-
-    def _sync_layout_menu(self, position: str) -> None:
-        pos = position if position in VALID_POSITIONS else "right"
-        self._current_position = pos
-        self._set_item_label(self.item_layout, f"Layout: {_LAYOUT_LABELS[pos]}")
-        self._syncing_layout = True
-        try:
-            for pos_id, item in self.layout_items.items():
-                if hasattr(item, "set_active"):
-                    item.set_active(pos_id == pos)
-        finally:
-            self._syncing_layout = False
-
     def build_menu(self) -> None:
         menu = self.Gtk.Menu()
 
@@ -270,20 +220,10 @@ class SidecarTray:
         menu.append(self.item_toggle)
         menu.append(self.Gtk.SeparatorMenuItem())
 
-        # Section 2: Display summary & quick layout picker
+        # Section 2: Compact status & panel power
         self.item_host = self._make_menu_item("Display: Checking…", sensitive=False)
         menu.append(self.item_host)
 
-        self.item_layout = self._make_menu_item(
-            f"Layout: {_LAYOUT_LABELS.get(self._current_position, 'Right')}"
-        )
-        self.layout_submenu = self._build_layout_submenu()
-        if hasattr(self.item_layout, "set_submenu"):
-            self.item_layout.set_submenu(self.layout_submenu)
-        menu.append(self.item_layout)
-        menu.append(self.Gtk.SeparatorMenuItem())
-
-        # Section 3: Client status & panel power
         self.item_client = self._make_menu_item("Client: Checking…", sensitive=False)
         menu.append(self.item_client)
 
@@ -292,7 +232,7 @@ class SidecarTray:
         menu.append(self.item_panel_toggle)
         menu.append(self.Gtk.SeparatorMenuItem())
 
-        # Section 4: Tools
+        # Section 3: Tools
         self.item_refresh = self._make_menu_item("Refresh Status")
         self.item_refresh.connect("activate", lambda _w: self.refresh_status(send_notification=True))
         menu.append(self.item_refresh)
@@ -306,42 +246,13 @@ class SidecarTray:
         menu.append(self.item_config)
         menu.append(self.Gtk.SeparatorMenuItem())
 
-        # Section 5: Quit
+        # Section 4: Quit
         self.item_quit = self._make_menu_item("Quit")
         self.item_quit.connect("activate", lambda _w: self.Gtk.main_quit())
         menu.append(self.item_quit)
 
         menu.show_all()
         self.indicator.set_menu(menu)
-
-    def _on_layout_selected(self, item: Any, pos: str) -> None:
-        if self._syncing_layout or self.is_busy:
-            return
-        if hasattr(item, "get_active") and not item.get_active():
-            return
-        if pos == self._current_position:
-            return
-        self.is_busy = True
-        self._set_item_label(self.item_layout, f"Layout: {_LAYOUT_LABELS.get(pos, pos)}…")
-
-        def worker() -> None:
-            try:
-                with self._config_lock:
-                    success, msg = self.controller.set_position(pos)
-            except Exception as exc:
-                success = False
-                msg = str(exc) or "Unexpected error updating display layout."
-            finally:
-                self.GLib.idle_add(self._after_toggle)
-
-            self.controller.notify(
-                "Linux Sidecar: Layout" if success else "Linux Sidecar: Layout Error",
-                msg,
-                icon=notification_icon(active=True) if success else "dialog-error",
-                urgency="normal" if success else "critical",
-            )
-
-        threading.Thread(target=worker, daemon=True).start()
 
     def _on_toggle_clicked(self, _widget: Any) -> None:
         if self.is_busy:
@@ -483,7 +394,6 @@ class SidecarTray:
             self._set_item_label(self.item_toggle, "Turn On Extended Display")
 
         self._set_item_label(self.item_host, _format_host_tray_label(st))
-        self._sync_layout_menu(str(st.get("position") or self.controller.config.get("position", "right")))
         self._set_item_label(self.item_client, _format_client_tray_label(st))
 
         mode = str(st.get("client_mode") or "manual")

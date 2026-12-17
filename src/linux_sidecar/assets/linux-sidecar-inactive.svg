@@ -1,14 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <!-- Primary host monitor (flat 2D, readable on both light and dark panels) -->
-  <rect x="3" y="13" width="32" height="26" rx="3" fill="#B8C2CC"/>
-  <rect x="6" y="16" width="26" height="19" rx="1" fill="#2B3540"/>
-  <rect x="9" y="19" width="11" height="10" rx="1" fill="#4E6073"/>
-  <rect x="16" y="39" width="6" height="5" fill="#B8C2CC"/>
-  <rect x="10" y="44" width="18" height="3" rx="1.5" fill="#B8C2CC"/>
+  <!-- Primary host monitor (flat 2D muted inactive silhouette) -->
+  <rect x="2" y="16" width="31" height="26" rx="3" fill="#9AA6B2"/>
+  <rect x="6" y="20" width="23" height="18" rx="1" fill="#232B33"/>
+  <rect x="14" y="42" width="7" height="5" fill="#9AA6B2"/>
+  <rect x="8" y="47" width="19" height="4" rx="2" fill="#9AA6B2"/>
 
-  <!-- Secondary display (inactive) -->
-  <rect x="39" y="21" width="22" height="19" rx="3" fill="#8C97A4"/>
-  <rect x="42" y="24" width="16" height="13" rx="1" fill="#3F4954"/>
-  <rect x="48" y="40" width="4" height="4" fill="#8C97A4"/>
-  <rect x="44" y="44" width="12" height="3" rx="1.5" fill="#8C97A4"/>
+  <!-- Secondary display outline only (clearly disconnected/off at 22px) -->
+  <rect x="38" y="22" width="23" height="19" rx="3" fill="none" stroke="#7A8694" stroke-width="3.5" stroke-dasharray="6 4"/>
+  <line x1="45" y1="27" x2="54" y2="36" stroke="#7A8694" stroke-width="3.2" stroke-linecap="round"/>
+  <line x1="54" y1="27" x2="45" y2="36" stroke="#7A8694" stroke-width="3.2" stroke-linecap="round"/>
 </svg>

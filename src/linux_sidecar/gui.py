@@ -9,7 +9,7 @@ import shutil
 import signal
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from linux_sidecar import __version__
@@ -29,6 +29,7 @@ from linux_sidecar.discover import (
     find_sunshine_config_dir,
 )
 from linux_sidecar.icons import ICON_NAME_ACTIVE, configure_app_identity, icon_file_path
+from linux_sidecar.layout import infer_position_from_offset, snap_virtual_position
 from linux_sidecar.theme import sync_gtk_theme
 
 BACKEND_OPTIONS: tuple[tuple[str, str], ...] = (
@@ -128,47 +129,66 @@ list.sidecar-list > row.activatable:active {
     border: 1px solid alpha(@borders, 0.85);
     border-radius: 8px;
 }
+.sidecar-canvas-bar {
+    border-top: 1px solid alpha(@borders, 0.45);
+    padding: 6px 10px;
+}
 .sidecar-pill {
     border-radius: 999px;
-    padding: 2px 8px;
-    border: 1px solid alpha(@borders, 0.70);
-    background-color: alpha(@theme_fg_color, 0.05);
+    padding: 1px 2px;
+    border: 1px solid transparent;
+    background-color: transparent;
 }
 .sidecar-pill label {
-    color: @theme_fg_color;
-    font-size: 0.82em;
-    font-weight: 600;
+    color: alpha(@theme_fg_color, 0.68);
+    font-size: 0.84em;
+    font-weight: 500;
 }
 .sidecar-dot {
-    min-width: 8px;
-    min-height: 8px;
+    min-width: 7px;
+    min-height: 7px;
     border-radius: 999px;
     background-color: alpha(@theme_fg_color, 0.45);
 }
 .sidecar-pill.state-ok {
-    background-color: alpha(@success_color, 0.14);
-    border-color: alpha(@success_color, 0.45);
+    background-color: transparent;
+    border-color: transparent;
 }
-.sidecar-pill.state-ok .sidecar-dot {
-    background-color: @success_color;
+.sidecar-pill.state-ok label {
+    color: alpha(@theme_fg_color, 0.68);
 }
 .sidecar-pill.state-active {
-    background-color: alpha(@theme_selected_bg_color, 0.14);
-    border-color: alpha(@theme_selected_bg_color, 0.45);
+    padding: 2px 8px;
+    background-color: alpha(@theme_fg_color, 0.06);
+    border-color: alpha(@borders, 0.72);
+}
+.sidecar-pill.state-active label {
+    color: @theme_fg_color;
+    font-weight: 600;
 }
 .sidecar-pill.state-active .sidecar-dot {
     background-color: @theme_selected_bg_color;
 }
 .sidecar-pill.state-warn {
-    background-color: alpha(@warning_color, 0.14);
-    border-color: alpha(@warning_color, 0.45);
+    padding: 2px 8px;
+    background-color: alpha(@warning_color, 0.11);
+    border-color: alpha(@warning_color, 0.38);
+}
+.sidecar-pill.state-warn label {
+    color: @theme_fg_color;
+    font-weight: 600;
 }
 .sidecar-pill.state-warn .sidecar-dot {
     background-color: @warning_color;
 }
 .sidecar-pill.state-error {
-    background-color: alpha(@error_color, 0.14);
-    border-color: alpha(@error_color, 0.45);
+    padding: 2px 8px;
+    background-color: alpha(@error_color, 0.11);
+    border-color: alpha(@error_color, 0.38);
+}
+.sidecar-pill.state-error label {
+    color: @theme_fg_color;
+    font-weight: 600;
 }
 .sidecar-pill.state-error .sidecar-dot {
     background-color: @error_color;
@@ -177,14 +197,14 @@ infobar.sidecar-infobar {
     border-radius: 8px;
 }
 infobar.sidecar-infobar.warning > revealer > box {
-    background-color: alpha(@warning_color, 0.12);
-    border: 1px solid alpha(@warning_color, 0.45);
+    background-color: alpha(@warning_color, 0.10);
+    border: 1px solid alpha(@warning_color, 0.38);
     border-radius: 8px;
     color: @theme_fg_color;
 }
 infobar.sidecar-infobar.error > revealer > box {
-    background-color: alpha(@error_color, 0.12);
-    border: 1px solid alpha(@error_color, 0.45);
+    background-color: alpha(@error_color, 0.10);
+    border: 1px solid alpha(@error_color, 0.38);
     border-radius: 8px;
     color: @theme_fg_color;
 }
@@ -194,7 +214,7 @@ infobar.sidecar-infobar button {
     border-color: @borders;
 }
 .diag-icon-ok {
-    color: @success_color;
+    color: alpha(@theme_fg_color, 0.48);
 }
 .diag-icon-warn {
     color: @warning_color;
@@ -203,7 +223,7 @@ infobar.sidecar-infobar button {
     color: @error_color;
 }
 .diag-icon-info {
-    color: alpha(@theme_fg_color, 0.65);
+    color: alpha(@theme_fg_color, 0.55);
 }
 .sidecar-mono {
     font-family: monospace;
@@ -212,14 +232,46 @@ infobar.sidecar-infobar button {
 .sidecar-feedback-error {
     color: @error_color;
 }
+.sidecar-segmented,
+.sidecar-nav {
+    background-color: alpha(@theme_fg_color, 0.04);
+    border: 1px solid alpha(@borders, 0.72);
+    border-radius: 6px;
+    padding: 2px;
+}
+.sidecar-segmented > button,
+.sidecar-segmented > button:backdrop,
+.sidecar-nav > button,
+.sidecar-nav > button:backdrop {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 4px;
+    padding: 4px 12px;
+    min-height: 22px;
+    margin: 0;
+    color: alpha(@theme_fg_color, 0.78);
+    font-weight: 500;
+}
+.sidecar-segmented > button:hover,
+.sidecar-nav > button:hover {
+    background-color: alpha(@theme_fg_color, 0.07);
+    color: @theme_fg_color;
+}
 .sidecar-segmented > button:checked,
 .sidecar-segmented > button:checked:backdrop,
 .sidecar-nav > button:checked,
 .sidecar-nav > button:checked:backdrop {
-    background-color: alpha(@theme_selected_bg_color, 0.24);
-    border-color: alpha(@theme_selected_bg_color, 0.72);
+    background-image: none;
+    background-color: alpha(@theme_fg_color, 0.16);
+    border: none;
+    box-shadow: none;
     color: @theme_fg_color;
     font-weight: 600;
+}
+.sidecar-nav > button.needs-attention {
+    padding-right: 16px;
 }
 switch.sidecar-switch:checked,
 switch.sidecar-switch:checked:backdrop {
@@ -228,8 +280,8 @@ switch.sidecar-switch:checked:backdrop {
 }
 switch.sidecar-switch:checked:disabled,
 switch.sidecar-switch:checked:disabled:backdrop {
-    background-color: alpha(@theme_selected_bg_color, 0.50);
-    border-color: alpha(@theme_selected_bg_color, 0.50);
+    background-color: alpha(@theme_selected_bg_color, 0.45);
+    border-color: alpha(@theme_selected_bg_color, 0.45);
 }
 popover.sidecar-popover {
     padding: 4px;
@@ -362,9 +414,23 @@ class TopologyLayout:
     link: tuple[float, float, float, float] | None
     position: str
     state: str
+    phys_world: list[tuple[int, int, int, int]] = field(default_factory=list)
+    virtual_world: tuple[int, int, int, int] = (0, 0, 1920, 1080)
+    origin_x: float = 0.0
+    origin_y: float = 0.0
+    world_min_x: float = 0.0
+    world_min_y: float = 0.0
+    scale: float = 1.0
 
 
-def _compute_topology_rects(status: dict[str, Any], width: float, height: float) -> TopologyLayout:
+def _compute_topology_rects(
+    status: dict[str, Any],
+    width: float,
+    height: float,
+    *,
+    custom_offset: tuple[int, int] | None = None,
+    frozen_frame: tuple[float, float, float, float, float] | None = None,
+) -> TopologyLayout:
     """Compute flat-2D display rectangles normalized to canvas coordinates."""
     position = str(status.get("position", "right"))
     if position not in ("left", "right", "above", "below"):
@@ -438,19 +504,59 @@ def _compute_topology_rects(status: dict[str, Any], width: float, height: float)
                 "state": d_state,
             })
 
+    raw_phys_min_x = min(p["x"] for p in world_phys)
+    raw_phys_min_y = min(p["y"] for p in world_phys)
+    for p in world_phys:
+        p["x"] -= raw_phys_min_x
+        p["y"] -= raw_phys_min_y
+
+    enabled_phys = [p for p in world_phys if p["enabled"]] or world_phys
+    phys_world_rects = [
+        (int(round(p["x"])), int(round(p["y"])), int(round(p["w"])), int(round(p["h"])))
+        for p in enabled_phys
+    ]
     phys_min_x = min(p["x"] for p in world_phys)
     phys_min_y = min(p["y"] for p in world_phys)
     phys_max_x = max(p["x"] + p["w"] for p in world_phys)
     phys_max_y = max(p["y"] + p["h"] for p in world_phys)
 
     actual_pos = status.get("actual_pos")
-    if (
+    cfg_vx = status.get("virtual_x")
+    cfg_vy = status.get("virtual_y")
+    has_cfg_offset = (
+        cfg_vx is not None
+        and cfg_vy is not None
+        and not isinstance(cfg_vx, (bool, float))
+        and not isinstance(cfg_vy, (bool, float))
+    )
+
+    if custom_offset is not None:
+        sx, sy = snap_virtual_position(
+            custom_offset[0], custom_offset[1], vw, vh, phys_world_rects
+        )
+        vx, vy = float(sx), float(sy)
+        position = infer_position_from_offset(sx, sy, vw, vh, phys_world_rects)
+    elif (
         virtual_active
         and has_real_coords
         and isinstance(actual_pos, (list, tuple))
         and len(actual_pos) == 2
     ):
-        vx, vy = float(actual_pos[0]), float(actual_pos[1])
+        vx = float(actual_pos[0]) - raw_phys_min_x
+        vy = float(actual_pos[1]) - raw_phys_min_y
+        position = infer_position_from_offset(
+            int(round(vx)), int(round(vy)), vw, vh, phys_world_rects
+        )
+    elif has_cfg_offset:
+        sx, sy = snap_virtual_position(int(cfg_vx), int(cfg_vy), vw, vh, phys_world_rects)
+        vx, vy = float(sx), float(sy)
+        position = infer_position_from_offset(sx, sy, vw, vh, phys_world_rects)
+    elif len(enabled_phys) > 1 and position in ("above", "below"):
+        primary = next((p for p in enabled_phys if p["primary"]), enabled_phys[0])
+        cx = int(round(primary["x"] + (primary["w"] - vw) * 0.5))
+        cy = int(round(primary["y"] - vh if position == "above" else primary["y"] + primary["h"]))
+        sx, sy = snap_virtual_position(cx, cy, vw, vh, phys_world_rects)
+        vx, vy = float(sx), float(sy)
     elif position == "left":
         vx, vy = phys_min_x - float(vw), phys_min_y
     elif position == "above":
@@ -460,36 +566,28 @@ def _compute_topology_rects(status: dict[str, Any], width: float, height: float)
     else:
         vx, vy = phys_max_x, phys_min_y
 
-    all_min_x = min(phys_min_x, vx)
-    all_min_y = min(phys_min_y, vy)
-    all_max_x = max(phys_max_x, vx + float(vw))
-    all_max_y = max(phys_max_y, vy + float(vh))
-    world_w = max(1.0, all_max_x - all_min_x)
-    world_h = max(1.0, all_max_y - all_min_y)
+    if frozen_frame is not None:
+        ox, oy, all_min_x, all_min_y, scale = frozen_frame
+    else:
+        all_min_x = min(phys_min_x, vx)
+        all_min_y = min(phys_min_y, vy)
+        all_max_x = max(phys_max_x, vx + float(vw))
+        all_max_y = max(phys_max_y, vy + float(vh))
+        world_w = max(1.0, all_max_x - all_min_x)
+        world_h = max(1.0, all_max_y - all_min_y)
 
-    pad_x, pad_y = 20.0, 14.0
-    gap = 26.0 if position in ("left", "right") else 22.0
-    gap_x = gap if position in ("left", "right") else 0.0
-    gap_y = gap if position in ("above", "below") else 0.0
-    avail_w = max(80.0, width - 2.0 * pad_x - gap_x)
-    avail_h = max(60.0, height - 2.0 * pad_y - gap_y)
-    scale = min(avail_w / world_w, avail_h / world_h)
+        pad_x, pad_y = 24.0, 16.0
+        avail_w = max(80.0, width - 2.0 * pad_x)
+        avail_h = max(60.0, height - 2.0 * pad_y)
+        scale = min(avail_w / world_w, avail_h / world_h)
+        ox = (width - world_w * scale) * 0.5
+        oy = (height - world_h * scale) * 0.5
 
-    drawn_w = world_w * scale + gap_x
-    drawn_h = world_h * scale + gap_y
-    ox = (width - drawn_w) * 0.5
-    oy = (height - drawn_h) * 0.5
-
-    p_shift_x = gap if position == "left" else 0.0
-    v_shift_x = gap if position == "right" else 0.0
-    p_shift_y = gap if position == "above" else 0.0
-    v_shift_y = gap if position == "below" else 0.0
-
+    inset = 1.5
     phys_rects: list[ScreenRect] = []
-    inset = 2.5 if len(world_phys) > 1 else 0.0
     for p in world_phys:
-        rx = ox + (p["x"] - all_min_x) * scale + p_shift_x + inset
-        ry = oy + (p["y"] - all_min_y) * scale + p_shift_y + inset
+        rx = ox + (p["x"] - all_min_x) * scale + inset
+        ry = oy + (p["y"] - all_min_y) * scale + inset
         rw = max(36.0, p["w"] * scale - 2.0 * inset)
         rh = max(28.0, p["h"] * scale - 2.0 * inset)
         phys_rects.append(
@@ -525,10 +623,10 @@ def _compute_topology_rects(status: dict[str, Any], width: float, height: float)
     else:
         v_sub = f"{vw}x{vh} @ {hz} Hz"
 
-    vrx = ox + (vx - all_min_x) * scale + v_shift_x
-    vry = oy + (vy - all_min_y) * scale + v_shift_y
-    vrw = max(44.0, float(vw) * scale)
-    vrh = max(32.0, float(vh) * scale)
+    vrx = ox + (vx - all_min_x) * scale + inset
+    vry = oy + (vy - all_min_y) * scale + inset
+    vrw = max(44.0, float(vw) * scale - 2.0 * inset)
+    vrh = max(32.0, float(vh) * scale - 2.0 * inset)
     virt_rect = ScreenRect(
         name=v_title,
         subtitle=v_sub,
@@ -541,30 +639,19 @@ def _compute_topology_rects(status: dict[str, Any], width: float, height: float)
         state=v_state,
     )
 
-    # Bridge line between nearest physical edge and virtual monitor edge.
-    p_left = min(r.x for r in phys_rects)
-    p_right = max(r.x + r.width for r in phys_rects)
-    p_top = min(r.y for r in phys_rects)
-    p_bottom = max(r.y + r.height for r in phys_rects)
-    mid_y = max(p_top + 10.0, min(p_bottom - 10.0, virt_rect.y + virt_rect.height * 0.5))
-    mid_x = max(p_left + 10.0, min(p_right - 10.0, virt_rect.x + virt_rect.width * 0.5))
-
-    link: tuple[float, float, float, float] | None = None
-    if position == "right" and virt_rect.x > p_right + 8.0:
-        link = (p_right + 4.0, mid_y, virt_rect.x - 4.0, mid_y)
-    elif position == "left" and p_left > virt_rect.x + virt_rect.width + 8.0:
-        link = (p_left - 4.0, mid_y, virt_rect.x + virt_rect.width + 4.0, mid_y)
-    elif position == "below" and virt_rect.y > p_bottom + 8.0:
-        link = (mid_x, p_bottom + 4.0, mid_x, virt_rect.y - 4.0)
-    elif position == "above" and p_top > virt_rect.y + virt_rect.height + 8.0:
-        link = (mid_x, p_top - 4.0, mid_x, virt_rect.y + virt_rect.height + 4.0)
-
     return TopologyLayout(
         physical=phys_rects,
         virtual=virt_rect,
-        link=link,
+        link=None,
         position=position,
         state=v_state,
+        phys_world=phys_world_rects,
+        virtual_world=(int(round(vx)), int(round(vy)), int(vw), int(vh)),
+        origin_x=ox,
+        origin_y=oy,
+        world_min_x=all_min_x,
+        world_min_y=all_min_y,
+        scale=scale,
     )
 
 
@@ -579,23 +666,155 @@ def _rounded_rect(cr: Any, x: float, y: float, w: float, h: float, r: float) -> 
 
 
 class _TopologyCanvas:
-    """Flat-2D theme-aware Cairo display arrangement preview."""
+    """Interactive flat-2D Cairo display layout editor."""
 
-    def __init__(self, Gtk: Any) -> None:
+    def __init__(
+        self,
+        Gtk: Any,
+        on_offset_changed: Callable[[int, int, str], None] | None = None,
+    ) -> None:
         self.Gtk = Gtk
+        self._on_offset_changed = on_offset_changed
         self.widget = Gtk.DrawingArea()
         if hasattr(self.widget, "set_size_request"):
-            self.widget.set_size_request(-1, 168)
+            self.widget.set_size_request(-1, 184)
         self.widget.set_hexpand(True)
         if hasattr(self.widget, "set_vexpand"):
             self.widget.set_vexpand(False)
         self._status: dict[str, Any] = {}
+        self._pending_offset: tuple[int, int] | None = None
+        self._last_layout: TopologyLayout | None = None
+        self._dragging = False
+        self._hover_virtual = False
+        self._grab_dx = 0.0
+        self._grab_dy = 0.0
+        self._drag_frame: tuple[float, float, float, float, float] | None = None
+
         self.widget.connect("draw", self._on_draw)
+        if hasattr(self.widget, "add_events"):
+            try:
+                from gi.repository import Gdk
+
+                mask = (
+                    Gdk.EventMask.BUTTON_PRESS_MASK
+                    | Gdk.EventMask.BUTTON_RELEASE_MASK
+                    | Gdk.EventMask.POINTER_MOTION_MASK
+                    | Gdk.EventMask.LEAVE_NOTIFY_MASK
+                )
+                self.widget.add_events(mask)
+                self.widget.connect("button-press-event", self._on_button_press)
+                self.widget.connect("motion-notify-event", self._on_motion)
+                self.widget.connect("button-release-event", self._on_button_release)
+                self.widget.connect("leave-notify-event", self._on_leave)
+            except Exception:
+                pass
 
     def update(self, status: dict[str, Any]) -> None:
         self._status = dict(status)
         if hasattr(self.widget, "queue_draw"):
             self.widget.queue_draw()
+
+    def set_pending_offset(self, offset: tuple[int, int] | None) -> None:
+        self._pending_offset = offset
+        if hasattr(self.widget, "queue_draw"):
+            self.widget.queue_draw()
+
+    def get_pending_offset(self) -> tuple[int, int] | None:
+        return self._pending_offset
+
+    def _set_cursor(self, name: str | None) -> None:
+        get_win = getattr(self.widget, "get_window", None)
+        if not callable(get_win):
+            return
+        gdk_win = get_win()
+        if gdk_win is None:
+            return
+        try:
+            from gi.repository import Gdk
+
+            if name is None:
+                gdk_win.set_cursor(None)
+            else:
+                cur = Gdk.Cursor.new_from_name(gdk_win.get_display(), name)
+                gdk_win.set_cursor(cur)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _hit_rect(rect: ScreenRect, px: float, py: float) -> bool:
+        return rect.x <= px <= rect.x + rect.width and rect.y <= py <= rect.y + rect.height
+
+    def _on_button_press(self, _widget: Any, event: Any) -> bool:
+        if getattr(event, "button", 1) != 1 or self._last_layout is None:
+            return False
+        layout = self._last_layout
+        if not self._hit_rect(layout.virtual, float(event.x), float(event.y)):
+            return False
+        self._dragging = True
+        self._drag_frame = (
+            layout.origin_x,
+            layout.origin_y,
+            layout.world_min_x,
+            layout.world_min_y,
+            layout.scale,
+        )
+        world_x = (float(event.x) - layout.origin_x) / layout.scale + layout.world_min_x
+        world_y = (float(event.y) - layout.origin_y) / layout.scale + layout.world_min_y
+        self._grab_dx = world_x - float(layout.virtual_world[0])
+        self._grab_dy = world_y - float(layout.virtual_world[1])
+        self._set_cursor("grabbing")
+        if hasattr(self.widget, "queue_draw"):
+            self.widget.queue_draw()
+        return True
+
+    def _on_motion(self, _widget: Any, event: Any) -> bool:
+        layout = self._last_layout
+        if layout is None:
+            return False
+        if not self._dragging:
+            over = self._hit_rect(layout.virtual, float(event.x), float(event.y))
+            if over != self._hover_virtual:
+                self._hover_virtual = over
+                self._set_cursor("grab" if over else None)
+            return False
+
+        frame = self._drag_frame
+        if frame is None or frame[4] <= 0:
+            return False
+        ox, oy, wmin_x, wmin_y, scale = frame
+        raw_vx = int(round((float(event.x) - ox) / scale + wmin_x - self._grab_dx))
+        raw_vy = int(round((float(event.y) - oy) / scale + wmin_y - self._grab_dy))
+        vw, vh = layout.virtual_world[2], layout.virtual_world[3]
+        sx, sy = snap_virtual_position(raw_vx, raw_vy, vw, vh, layout.phys_world)
+        if self._pending_offset != (sx, sy):
+            self._pending_offset = (sx, sy)
+            pos = infer_position_from_offset(sx, sy, vw, vh, layout.phys_world)
+            if self._on_offset_changed is not None:
+                self._on_offset_changed(sx, sy, pos)
+            if hasattr(self.widget, "queue_draw"):
+                self.widget.queue_draw()
+        return True
+
+    def _on_button_release(self, _widget: Any, event: Any) -> bool:
+        if not self._dragging or getattr(event, "button", 1) != 1:
+            return False
+        self._dragging = False
+        self._drag_frame = None
+        over = (
+            self._last_layout is not None
+            and self._hit_rect(self._last_layout.virtual, float(event.x), float(event.y))
+        )
+        self._hover_virtual = over
+        self._set_cursor("grab" if over else None)
+        if hasattr(self.widget, "queue_draw"):
+            self.widget.queue_draw()
+        return True
+
+    def _on_leave(self, _widget: Any, _event: Any) -> bool:
+        if not self._dragging and self._hover_virtual:
+            self._hover_virtual = False
+            self._set_cursor(None)
+        return False
 
     @staticmethod
     def _lookup_rgba(
@@ -630,27 +849,22 @@ class _TopologyCanvas:
         base = self._lookup_rgba(ctx, "theme_base_color", (0.12, 0.14, 0.16, 1.0))
         border = self._lookup_rgba(ctx, "borders", (0.45, 0.48, 0.52, 0.5))
         accent = self._lookup_rgba(ctx, "theme_selected_bg_color", (0.24, 0.60, 0.91, 1.0))
-        ok_col = self._lookup_rgba(ctx, "success_color", (0.15, 0.68, 0.38, 1.0))
         warn_col = self._lookup_rgba(ctx, "warning_color", (0.90, 0.49, 0.13, 1.0))
         err_col = self._lookup_rgba(ctx, "error_color", (0.85, 0.27, 0.33, 1.0))
 
-        # Matte background + subtle blueprint dot grid.
+        # Calm matte background.
         cr.set_source_rgba(base[0], base[1], base[2], 1.0)
         _rounded_rect(cr, 0.0, 0.0, width, height, 7.0)
         cr.fill()
 
-        cr.set_source_rgba(fg[0], fg[1], fg[2], 0.07)
-        step = 16.0
-        y = 12.0
-        while y < height - 6.0:
-            x = 12.0
-            while x < width - 6.0:
-                cr.arc(x, y, 0.9, 0.0, 2.0 * math.pi)
-                cr.fill()
-                x += step
-            y += step
-
-        layout = _compute_topology_rects(self._status, width, height)
+        layout = _compute_topology_rects(
+            self._status,
+            width,
+            height,
+            custom_offset=self._pending_offset,
+            frozen_frame=self._drag_frame if self._dragging else None,
+        )
+        self._last_layout = layout
 
         def draw_label_pair(rect: ScreenRect, dot_color: tuple[float, float, float, float] | None) -> None:
             pad = 8.0
@@ -671,103 +885,92 @@ class _TopologyCanvas:
             sub_layout.set_text(rect.subtitle, -1)
             _, s_h = sub_layout.get_pixel_size()
 
-            show_sub = rect.height >= (t_h + s_h + 14.0)
+            show_sub = rect.height >= (t_h + s_h + 16.0)
             block_h = (t_h + 3.0 + s_h) if show_sub else t_h
             start_y = rect.y + (rect.height - block_h) * 0.5
 
             if dot_color is not None and rect.width >= 60.0 and rect.height >= 42.0:
-                cr.set_source_rgba(dot_color[0], dot_color[1], dot_color[2], 0.95)
-                cr.arc(rect.x + rect.width - 10.0, rect.y + 10.0, 3.5, 0.0, 2.0 * math.pi)
+                cr.set_source_rgba(dot_color[0], dot_color[1], dot_color[2], 0.90)
+                cr.arc(rect.x + rect.width - 10.0, rect.y + 10.0, 3.2, 0.0, 2.0 * math.pi)
                 cr.fill()
 
-            text_alpha = 0.92 if (rect.enabled or rect.is_virtual) else 0.45
-            if rect.is_virtual and rect.state == "inactive":
-                text_alpha = 0.62
+            text_alpha = 0.90 if (rect.enabled or rect.is_virtual) else 0.45
+            if rect.is_virtual and rect.state == "inactive" and not self._dragging:
+                text_alpha = 0.72
             cr.set_source_rgba(fg[0], fg[1], fg[2], text_alpha)
             cr.move_to(rect.x + pad, start_y)
             PangoCairo.show_layout(cr, title_layout)
 
             if show_sub:
-                cr.set_source_rgba(fg[0], fg[1], fg[2], text_alpha * 0.72)
+                cr.set_source_rgba(fg[0], fg[1], fg[2], text_alpha * 0.68)
                 cr.move_to(rect.x + pad, start_y + t_h + 3.0)
                 PangoCairo.show_layout(cr, sub_layout)
 
-        # Draw physical monitors.
+        # Draw physical monitors with calm KDE-like bottom bar on primary display.
         mix_fill = (
-            bg[0] * 0.55 + base[0] * 0.45,
-            bg[1] * 0.55 + base[1] * 0.45,
-            bg[2] * 0.55 + base[2] * 0.45,
+            bg[0] * 0.58 + base[0] * 0.42,
+            bg[1] * 0.58 + base[1] * 0.42,
+            bg[2] * 0.58 + base[2] * 0.42,
         )
         for rect in layout.physical:
-            _rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 6.0)
+            _rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 5.0)
             if rect.state == "warn":
-                cr.set_source_rgba(warn_col[0], warn_col[1], warn_col[2], 0.14)
+                cr.set_source_rgba(warn_col[0], warn_col[1], warn_col[2], 0.12)
             elif rect.enabled:
                 cr.set_source_rgba(mix_fill[0], mix_fill[1], mix_fill[2], 0.95)
             else:
                 cr.set_source_rgba(fg[0], fg[1], fg[2], 0.04)
             cr.fill_preserve()
 
-            cr.set_line_width(1.5)
+            cr.set_line_width(1.25)
             cr.set_dash([])
             if rect.state == "warn":
-                cr.set_source_rgba(warn_col[0], warn_col[1], warn_col[2], 0.85)
-            elif rect.is_primary and rect.enabled:
-                cr.set_source_rgba(accent[0], accent[1], accent[2], 0.65)
+                cr.set_source_rgba(warn_col[0], warn_col[1], warn_col[2], 0.80)
             else:
                 cr.set_source_rgba(border[0], border[1], border[2], 0.85)
             cr.stroke()
+
+            if rect.is_primary and rect.enabled and rect.height >= 24.0:
+                cr.set_source_rgba(fg[0], fg[1], fg[2], 0.28)
+                cr.rectangle(rect.x + 1.0, rect.y + rect.height - 4.0, rect.width - 2.0, 3.0)
+                cr.fill()
             draw_label_pair(rect, warn_col if rect.state == "warn" else None)
 
-        # Draw virtual monitor.
+        # Draw draggable virtual monitor (calm accent when active/dragging, restrained otherwise).
         vr = layout.virtual
-        _rounded_rect(cr, vr.x, vr.y, vr.width, vr.height, 6.0)
-        state_colors = {
-            "streaming": ok_col,
-            "active": accent,
-            "warn": warn_col,
-            "error": err_col,
-        }
-        v_col = state_colors.get(vr.state)
+        _rounded_rect(cr, vr.x, vr.y, vr.width, vr.height, 5.0)
+        if vr.state == "warn":
+            v_col = warn_col
+        elif vr.state == "error":
+            v_col = err_col
+        elif vr.state in ("streaming", "active") or self._dragging:
+            v_col = accent
+        else:
+            v_col = None
+
         if v_col is not None:
-            cr.set_source_rgba(v_col[0], v_col[1], v_col[2], 0.13)
+            fill_a = 0.16 if self._dragging else 0.10
+            cr.set_source_rgba(v_col[0], v_col[1], v_col[2], fill_a)
             cr.fill_preserve()
-            cr.set_source_rgba(v_col[0], v_col[1], v_col[2], 0.88)
-            cr.set_line_width(2.0)
+            cr.set_source_rgba(v_col[0], v_col[1], v_col[2], 0.82 if self._dragging else 0.68)
+            cr.set_line_width(2.0 if self._dragging else 1.5)
             cr.set_dash([])
             cr.stroke()
+            if vr.height >= 24.0:
+                cr.set_source_rgba(v_col[0], v_col[1], v_col[2], 0.72)
+                cr.rectangle(vr.x + 1.0, vr.y + vr.height - 4.0, vr.width - 2.0, 3.0)
+                cr.fill()
         else:
-            cr.set_source_rgba(fg[0], fg[1], fg[2], 0.03)
+            cr.set_source_rgba(fg[0], fg[1], fg[2], 0.04)
             cr.fill_preserve()
-            cr.set_source_rgba(fg[0], fg[1], fg[2], 0.36)
-            cr.set_line_width(1.5)
+            cr.set_source_rgba(fg[0], fg[1], fg[2], 0.40)
+            cr.set_line_width(1.25)
             cr.set_dash([5.0, 4.0])
             cr.stroke()
             cr.set_dash([])
 
-        draw_label_pair(vr, v_col)
-
-        # Draw direction bridge chevron between physical and virtual displays.
-        if layout.link is not None:
-            x1, y1, x2, y2 = layout.link
-            l_col = v_col if v_col is not None else fg
-            l_alpha = 0.80 if v_col is not None else 0.32
-            cr.set_source_rgba(l_col[0], l_col[1], l_col[2], l_alpha)
-            cr.set_line_width(1.5)
-            cr.set_dash([3.0, 3.0] if v_col is None else [])
-            cr.move_to(x1, y1)
-            cr.line_to(x2, y2)
-            cr.stroke()
-            cr.set_dash([])
-
-            angle = math.atan2(y2 - y1, x2 - x1)
-            head = 5.0
-            cr.move_to(x2, y2)
-            cr.line_to(x2 - head * math.cos(angle - 0.55), y2 - head * math.sin(angle - 0.55))
-            cr.move_to(x2, y2)
-            cr.line_to(x2 - head * math.cos(angle + 0.55), y2 - head * math.sin(angle + 0.55))
-            cr.stroke()
-
+        dot = warn_col if vr.state == "warn" else (err_col if vr.state == "error" else None)
+        draw_label_pair(vr, dot)
         return False
 
 
@@ -782,8 +985,8 @@ class _SegmentedPicker:
         self._callbacks: list[Callable[[Any], None]] = []
         self.buttons: dict[str, Any] = {}
 
-        self.widget = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        _add_class(self.widget, "linked", "sidecar-segmented")
+        self.widget = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        _add_class(self.widget, "sidecar-segmented")
         first_btn: Any = None
         for idx, (opt_id, label) in enumerate(options):
             if idx == 0:
@@ -914,7 +1117,7 @@ class _ResolutionPicker:
         self.preset_buttons: dict[str, Any] = {}
 
         self.widget = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        _add_class(self.widget, "linked", "sidecar-segmented")
+        _add_class(self.widget, "linked")
 
         self.entry = Gtk.Entry()
         if hasattr(self.entry, "set_width_chars"):
@@ -999,6 +1202,7 @@ class SidecarWindow:
         self._lock = getattr(controller, "_lock", threading.RLock())
         self._busy = False
         self._panel_busy = False
+        self._layout_busy = False
         self._saving = False
         self._refreshing = False
         self._doctor_running = False
@@ -1007,6 +1211,7 @@ class SidecarWindow:
         self._doctor_text = ""
         self._last_status: dict[str, Any] = {}
         self._last_doctor: dict[str, Any] | None = None
+        self._pending_layout: tuple[int, int, str] | None = None
         self._alert_action_kind: str = ""
         self._discovered: list[DiscoveredClient] = []
         self._ellipsize_end = _pango_ellipsize_end() if gtk_modules is None else None
@@ -1021,7 +1226,7 @@ class SidecarWindow:
         self._theme_proxy = sync_gtk_theme(Gtk, GLib)
 
         self.window = Gtk.Window(title="Linux Sidecar")
-        self.window.set_default_size(700, 610)
+        self.window.set_default_size(700, 635)
         self.window.set_border_width(0)
         self._apply_window_icon()
         self._install_css()
@@ -1117,7 +1322,10 @@ class SidecarWindow:
         dot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         _set_align(dot, halign=center, valign=center)
         _add_class(dot, "sidecar-dot")
+        if hasattr(dot, "set_no_show_all"):
+            dot.set_no_show_all(True)
         pill.pack_start(dot, False, False, 0)
+        pill._sidecar_dot = dot
 
         lbl = self._make_label(text, halign=center, xalign=None)
         _set_align(lbl, valign=center)
@@ -1137,6 +1345,9 @@ class SidecarWindow:
         _remove_class(pill, *_PILL_STATE_CLASSES)
         if state in ("ok", "active", "warn", "error"):
             _add_class(pill, f"state-{state}")
+        dot = getattr(pill, "_sidecar_dot", None)
+        if dot is not None and hasattr(dot, "set_visible"):
+            dot.set_visible(state in ("active", "warn", "error"))
         label.set_text(text)
         if tooltip is not None:
             _set_tooltip(pill, tooltip)
@@ -1337,11 +1548,41 @@ class SidecarWindow:
         action_area.pack_start(self.btn_alert_action, False, False, 0)
         page.pack_start(self.info_alert, False, False, 0)
 
-        # Live Display Topology Canvas
+        # Live Display Topology Canvas (interactive drag-to-arrange)
         canvas_frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         _add_class(canvas_frame, "sidecar-canvas-frame")
-        self.topology_canvas = _TopologyCanvas(Gtk)
+        self.topology_canvas = _TopologyCanvas(Gtk, on_offset_changed=self._on_topology_dragged)
         canvas_frame.pack_start(self.topology_canvas.widget, True, True, 0)
+
+        canvas_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        _add_class(canvas_bar, "sidecar-canvas-bar")
+        self.lbl_layout_hint = self._make_label(
+            "Drag Virtual-1 to arrange display layout",
+            css_classes=("sidecar-row-subtitle",),
+            ellipsize=True,
+        )
+        _set_align(self.lbl_layout_hint, valign=center)
+        self.lbl_layout_hint.set_hexpand(True)
+        canvas_bar.pack_start(self.lbl_layout_hint, True, True, 0)
+
+        self.spn_layout_busy = Gtk.Spinner()
+        if hasattr(self.spn_layout_busy, "set_no_show_all"):
+            self.spn_layout_busy.set_no_show_all(True)
+        if hasattr(self.spn_layout_busy, "set_visible"):
+            self.spn_layout_busy.set_visible(False)
+        canvas_bar.pack_start(self.spn_layout_busy, False, False, 0)
+
+        self.btn_layout_reset = Gtk.Button(label="Reset")
+        self.btn_layout_reset.set_sensitive(False)
+        self.btn_layout_reset.connect("clicked", self._on_reset_layout_clicked)
+        canvas_bar.pack_start(self.btn_layout_reset, False, False, 0)
+
+        self.btn_layout_apply = Gtk.Button(label="Apply Layout")
+        self.btn_layout_apply.set_sensitive(False)
+        self.btn_layout_apply.connect("clicked", self._on_apply_layout_clicked)
+        canvas_bar.pack_start(self.btn_layout_apply, False, False, 0)
+
+        canvas_frame.pack_start(canvas_bar, False, False, 0)
         page.pack_start(canvas_frame, False, False, 0)
 
         # Controls ListBox
@@ -1362,7 +1603,7 @@ class SidecarWindow:
         _add_class(self.sw_stream, "sidecar-switch")
         _set_align(self.sw_stream, valign=center)
         _set_accessible_name(self.sw_stream, "Toggle extended display")
-        self.sw_stream.connect("notify::active", self._on_stream_switch_toggled)
+        self.sw_stream.connect("state-set", self._on_stream_switch_state_set)
         stream_ctrl_box.pack_start(self.spn_stream_busy, False, False, 0)
         stream_ctrl_box.pack_start(self.sw_stream, False, False, 0)
 
@@ -1397,7 +1638,7 @@ class SidecarWindow:
         _add_class(self.sw_panel, "sidecar-switch")
         _set_align(self.sw_panel, valign=center)
         _set_accessible_name(self.sw_panel, "Toggle client display power")
-        self.sw_panel.connect("notify::active", self._on_panel_switch_toggled)
+        self.sw_panel.connect("state-set", self._on_panel_switch_state_set)
 
         panel_ctrl_box.pack_start(self.spn_panel_busy, False, False, 0)
         panel_ctrl_box.pack_start(self.btn_panel_wake, False, False, 0)
@@ -1565,7 +1806,7 @@ class SidecarWindow:
         self.lst_clients.connect("row-activated", self._on_client_row_selected)
         sc = Gtk.ScrolledWindow()
         sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        sc.set_min_content_height(96)
+        sc.set_min_content_height(56)
         shadow_type = getattr(Gtk, "ShadowType", None)
         if shadow_type is not None and hasattr(sc, "set_shadow_type"):
             sc.set_shadow_type(shadow_type.NONE)
@@ -1688,6 +1929,17 @@ class SidecarWindow:
             compact=True,
         )
         self.ssh_list.add(row_poll)
+
+        self.sw_panel_off_on_stop = Gtk.Switch()
+        _add_class(self.sw_panel_off_on_stop, "sidecar-switch")
+        _set_accessible_name(self.sw_panel_off_on_stop, "Power off client DRM panel on stop")
+        row_panel_stop, _, _, _ = self._make_list_row(
+            "Power Off Panel on Stop",
+            "Disable client DRM and backlight when extended display turns off",
+            control=self.sw_panel_off_on_stop,
+            compact=True,
+        )
+        self.ssh_list.add(row_panel_stop)
 
         self.sw_sudo = Gtk.Switch()
         _add_class(self.sw_sudo, "sidecar-switch")
@@ -1875,15 +2127,136 @@ class SidecarWindow:
         self.lbl_feedback.set_text(message)
         _set_tooltip(self.lbl_feedback, message)
 
+    @staticmethod
+    def _set_switch_state(switch: Any, active: bool) -> None:
+        switch.set_active(active)
+        if hasattr(switch, "set_state"):
+            switch.set_state(active)
+
     def _preview_topology_from_form(self) -> None:
         if not self._last_status:
             return
         preview = dict(self._last_status)
         preview["position"] = self.position_picker.get_active_id()
+        preview["virtual_x"] = None
+        preview["virtual_y"] = None
         res = self.resolution_picker.get_text()
         if parse_resolution(res) is not None:
             preview["resolution"] = res
+        self._pending_layout = None
+        self.topology_canvas.set_pending_offset(None)
         self.topology_canvas.update(preview)
+        self._sync_layout_toolbar()
+
+    def _on_topology_dragged(self, vx: int, vy: int, inferred_pos: str) -> None:
+        self._pending_layout = (vx, vy, inferred_pos)
+        self._sync_layout_toolbar()
+
+    def _sync_layout_toolbar(self) -> None:
+        has_custom = (
+            self._last_status.get("virtual_x") is not None
+            and self._last_status.get("virtual_y") is not None
+        )
+        if self._layout_busy:
+            self.btn_layout_apply.set_sensitive(False)
+            self.btn_layout_reset.set_sensitive(False)
+            return
+        if self._pending_layout is not None:
+            vx, vy, pos = self._pending_layout
+            self.lbl_layout_hint.set_text(
+                f"Unsaved layout: {pos.capitalize()} ({vx}, {vy})"
+            )
+            self.btn_layout_apply.set_sensitive(True)
+            self.btn_layout_reset.set_sensitive(True)
+        elif has_custom:
+            vx = self._last_status.get("virtual_x")
+            vy = self._last_status.get("virtual_y")
+            pos = str(self._last_status.get("position", "right")).capitalize()
+            self.lbl_layout_hint.set_text(
+                f"Custom layout: {pos} ({vx}, {vy}) · Drag Virtual-1 to adjust"
+            )
+            self.btn_layout_apply.set_sensitive(False)
+            self.btn_layout_reset.set_sensitive(True)
+        else:
+            pos = str(self._last_status.get("position", "right")).capitalize()
+            self.lbl_layout_hint.set_text(
+                f"Layout: {pos} · Drag Virtual-1 to arrange"
+            )
+            self.btn_layout_apply.set_sensitive(False)
+            self.btn_layout_reset.set_sensitive(False)
+
+    def _on_apply_layout_clicked(self, _widget: Any) -> None:
+        if self._layout_busy or self._pending_layout is None:
+            return
+        vx, vy, pos = self._pending_layout
+        self._commit_layout_async(pos, vx, vy)
+
+    def _on_reset_layout_clicked(self, _widget: Any) -> None:
+        if self._layout_busy:
+            return
+        had_saved_custom = (
+            self._last_status.get("virtual_x") is not None
+            and self._last_status.get("virtual_y") is not None
+        )
+        self._pending_layout = None
+        self.topology_canvas.set_pending_offset(None)
+        if had_saved_custom:
+            pos = self.position_picker.get_active_id() or str(
+                self._last_status.get("position", "right")
+            )
+            self._commit_layout_async(pos, None, None)
+        else:
+            self._sync_layout_toolbar()
+            self._set_feedback("Reverted unsaved layout drag.", is_error=False)
+
+    def _commit_layout_async(
+        self,
+        pos: str,
+        vx: int | None,
+        vy: int | None,
+    ) -> None:
+        self._layout_busy = True
+        self._set_spinner_active(self.spn_layout_busy, True)
+        self.btn_layout_apply.set_sensitive(False)
+        self.btn_layout_reset.set_sensitive(False)
+        self.lbl_layout_hint.set_text("Applying display layout…")
+        self._set_feedback("Applying display layout…", is_error=False)
+
+        def worker() -> None:
+            try:
+                with self._lock:
+                    ok, msg = self.controller.set_layout(pos, vx, vy)
+            except Exception as exc:
+                ok, msg = False, str(exc)
+            self.GLib.idle_add(self._after_layout_applied, ok, msg, pos, vx, vy)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _after_layout_applied(
+        self,
+        ok: bool,
+        msg: str,
+        pos: str,
+        vx: int | None,
+        vy: int | None,
+    ) -> bool:
+        self._layout_busy = False
+        self._set_spinner_active(self.spn_layout_busy, False)
+        if ok:
+            self._pending_layout = None
+            self.topology_canvas.set_pending_offset(None)
+            self.position_picker.set_active_id(pos)
+            self._last_status["position"] = pos
+            self._last_status["virtual_x"] = vx
+            self._last_status["virtual_y"] = vy
+            self._set_feedback(msg, is_error=False)
+            if self.on_config_saved:
+                self.on_config_saved()
+            self.refresh_status()
+        else:
+            self._set_feedback(f"Error: {msg}", is_error=True)
+        self._sync_layout_toolbar()
+        return False
 
     def _load_form_from_config(self) -> None:
         with self._lock:
@@ -1904,6 +2277,7 @@ class SidecarWindow:
         self.ent_client_user.set_text(str_field(cfg, "client_user"))
         self.spn_client_port.set_value(int(cfg.get("client_port", 22)))
         self.ent_client_service.set_text(str_field(cfg, "client_service", "moonlight.service"))
+        self.sw_panel_off_on_stop.set_active(bool(cfg.get("disable_client_panel_on_stop", True)))
         self.sw_sudo.set_active(bool(cfg.get("use_sudo", True)))
         self.spn_poll.set_value(int(cfg.get("poll_interval_sec", 30)))
 
@@ -1927,6 +2301,9 @@ class SidecarWindow:
         cfg["refresh_rate"] = int(self.spn_refresh.get_value())
         cfg["scale"] = round(float(self.spn_scale.get_value()), 2)
         cfg["position"] = self.position_picker.get_active_id() or "right"
+        if cfg["position"] != str_field(self.controller.config, "position", "right"):
+            cfg["virtual_x"] = None
+            cfg["virtual_y"] = None
         cfg["sunshine_service"] = self.ent_sunshine.get_text().strip() or "auto"
 
         cfg["client_mode"] = self.client_mode_picker.get_active_id() or "manual"
@@ -1936,6 +2313,7 @@ class SidecarWindow:
         cfg["client_user"] = self.ent_client_user.get_text().strip()
         cfg["client_port"] = int(self.spn_client_port.get_value())
         cfg["client_service"] = self.ent_client_service.get_text().strip() or "moonlight.service"
+        cfg["disable_client_panel_on_stop"] = bool(self.sw_panel_off_on_stop.get_active())
         cfg["use_sudo"] = bool(self.sw_sudo.get_active())
         cfg["poll_interval_sec"] = int(self.spn_poll.get_value())
 
@@ -1949,6 +2327,7 @@ class SidecarWindow:
             return
         with self._lock:
             prev_disable_input = bool(self.controller.config.get("disable_client_input", False))
+            prev_position = str_field(self.controller.config, "position", "right")
         cfg = self._collect_config_from_form()
         errors = validate_config(cfg, require_client=False)
         if errors:
@@ -1963,6 +2342,8 @@ class SidecarWindow:
             return
 
         base_feedback = f"Saved to {self.controller.config_path}"
+        if cfg["position"] != prev_position and self._last_status.get("virtual_active"):
+            self._commit_layout_async(cfg["position"], None, None)
         disable_input = bool(cfg["disable_client_input"])
         if disable_input != prev_disable_input:
             self._apply_input_policy_async(disable_input, base_feedback=base_feedback)
@@ -2077,16 +2458,19 @@ class SidecarWindow:
             if client.sudo_ok:
                 tags.append("sudo OK")
             badge_text = ", ".join(tags) if tags else "ssh"
-            pill, _dot, _lbl = self._make_pill(badge_text, "ok" if client.sudo_ok else "muted")
+            pill, _dot, _lbl = self._make_pill(badge_text, "muted")
             row, _, _, _ = self._make_list_row(
                 client.hostname or client.ip,
                 f"{client.ssh_user}@{client.ip}",
                 icon_name="computer-symbolic",
                 control=pill,
                 activatable=True,
+                compact=True,
             )
             self.lst_clients.add(row)
         self.lst_clients.show_all()
+        if hasattr(self.scan_scrolled, "set_min_content_height"):
+            self.scan_scrolled.set_min_content_height(min(132, max(54, len(found) * 54)))
         if hasattr(self.scan_scrolled, "set_visible"):
             self.scan_scrolled.set_visible(True)
         return False
@@ -2106,10 +2490,11 @@ class SidecarWindow:
                 is_error=False,
             )
 
-    def _on_stream_switch_toggled(self, switch: Any, _pspec: Any = None) -> None:
+    def _on_stream_switch_state_set(self, _switch: Any, desired_state: bool) -> bool:
         if self._syncing_switches:
-            return
-        self._start_or_stop_stream(bool(switch.get_active()))
+            return False
+        self._start_or_stop_stream(bool(desired_state))
+        return True
 
     def _start_or_stop_stream(self, turn_on: bool) -> None:
         if self._busy:
@@ -2117,7 +2502,20 @@ class SidecarWindow:
         self._busy = True
         self.sw_stream.set_sensitive(False)
         self._set_spinner_active(self.spn_stream_busy, True)
-        self.lbl_banner.set_text("Starting extended display…" if turn_on else "Stopping extended display…")
+        if turn_on:
+            self._set_pill_state(self.stream_pill, self.lbl_stream_badge, "Starting…", "active")
+            self.lbl_banner.set_text("Creating virtual display and connecting client…")
+            self._set_feedback("Starting extended display…", is_error=False)
+        else:
+            stop_panel = bool(self.controller.config.get("disable_client_panel_on_stop", True))
+            sub = (
+                "Stopping stream and powering off client display…"
+                if stop_panel
+                else "Stopping stream and removing virtual display…"
+            )
+            self._set_pill_state(self.stream_pill, self.lbl_stream_badge, "Stopping…", "muted")
+            self.lbl_banner.set_text(sub)
+            self._set_feedback("Stopping extended display…", is_error=False)
 
         def worker() -> None:
             try:
@@ -2129,25 +2527,36 @@ class SidecarWindow:
                     ok, msg = self.controller.stop_screen(verbose=False)
             except Exception as exc:
                 ok, msg = False, str(exc)
-            self.GLib.idle_add(self._after_toggle, ok, msg)
+            self.GLib.idle_add(self._after_toggle, turn_on, ok, msg)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _after_toggle(self, ok: bool, msg: str) -> bool:
+    def _after_toggle(self, desired_on: bool, ok: bool, msg: str) -> bool:
         self._busy = False
         self.sw_stream.set_sensitive(True)
         self._set_spinner_active(self.spn_stream_busy, False)
+        self._syncing_switches = True
+        try:
+            self._set_switch_state(
+                self.sw_stream,
+                desired_on if ok else bool(self._last_status.get("virtual_active", False)),
+            )
+        finally:
+            self._syncing_switches = False
         self._set_feedback(msg if ok else f"Error: {msg}", is_error=not ok)
+        if not ok:
+            self._set_alert("diagnostics", msg, "Diagnostics", is_error=True)
         self.refresh_status()
         if self.on_config_saved:
             self.on_config_saved()
         return False
 
-    def _on_panel_switch_toggled(self, switch: Any, _pspec: Any = None) -> None:
+    def _on_panel_switch_state_set(self, _switch: Any, desired_state: bool) -> bool:
         if self._syncing_switches:
-            return
-        action = "on" if bool(switch.get_active()) else "off"
+            return False
+        action = "on" if bool(desired_state) else "off"
         self._on_panel_action_clicked(action)
+        return True
 
     def _on_panel_action_clicked(self, action: str) -> None:
         if self._panel_busy:
@@ -2156,7 +2565,14 @@ class SidecarWindow:
         self.sw_panel.set_sensitive(False)
         self.btn_panel_wake.set_sensitive(False)
         self._set_spinner_active(self.spn_panel_busy, True)
-        self._set_feedback(f"Updating client display power ({action})…", is_error=False)
+        if action == "on":
+            self._set_pill_state(self.panel_pill, self.lbl_panel_badge, "Waking…", "active")
+            self.lbl_panel_subtitle.set_text("Enabling client DRM connector and backlight…")
+            self._set_feedback("Waking client display panel…", is_error=False)
+        else:
+            self._set_pill_state(self.panel_pill, self.lbl_panel_badge, "Powering Off…", "muted")
+            self.lbl_panel_subtitle.set_text("Disabling client DRM connector and backlight…")
+            self._set_feedback("Powering off client display panel…", is_error=False)
 
         def worker() -> None:
             try:
@@ -2165,13 +2581,22 @@ class SidecarWindow:
                 ok, msg = self.controller.control_client_panel(action, verbose=False)
             except Exception as exc:
                 ok, msg = False, str(exc)
-            self.GLib.idle_add(self._after_panel_action, ok, msg)
+            self.GLib.idle_add(self._after_panel_action, action, ok, msg)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _after_panel_action(self, ok: bool, msg: str) -> bool:
+    def _after_panel_action(self, action: str, ok: bool, msg: str) -> bool:
         self._panel_busy = False
         self._set_spinner_active(self.spn_panel_busy, False)
+        self._syncing_switches = True
+        try:
+            if ok:
+                self._set_switch_state(self.sw_panel, action == "on")
+            else:
+                was_on = self._last_status.get("panel_is_off") is False
+                self._set_switch_state(self.sw_panel, was_on)
+        finally:
+            self._syncing_switches = False
         self._set_feedback(msg if ok else f"Error: {msg}", is_error=not ok)
         self._update_panel_controls(self._last_status)
         self.refresh_status()
@@ -2244,7 +2669,7 @@ class SidecarWindow:
             if mode != "ssh-systemd":
                 self._set_pill_state(self.panel_pill, self.lbl_panel_badge, "Not Remote", "muted")
                 self.lbl_panel_subtitle.set_text("Available in SSH Kiosk mode")
-                self.sw_panel.set_active(False)
+                self._set_switch_state(self.sw_panel, False)
                 self.sw_panel.set_sensitive(False)
                 self.btn_panel_wake.set_sensitive(False)
                 _set_tooltip(self.sw_panel, "Available in SSH Kiosk mode")
@@ -2254,7 +2679,7 @@ class SidecarWindow:
             if not client_host:
                 self._set_pill_state(self.panel_pill, self.lbl_panel_badge, "Unconfigured", "muted")
                 self.lbl_panel_subtitle.set_text("Set a client host in the Client tab")
-                self.sw_panel.set_active(False)
+                self._set_switch_state(self.sw_panel, False)
                 self.sw_panel.set_sensitive(False)
                 self.btn_panel_wake.set_sensitive(False)
                 _set_tooltip(self.sw_panel, "Set a client host in the Client tab")
@@ -2264,7 +2689,7 @@ class SidecarWindow:
             if not online:
                 self._set_pill_state(self.panel_pill, self.lbl_panel_badge, "Offline", "error")
                 self.lbl_panel_subtitle.set_text(f"{client_host} is unreachable over SSH")
-                self.sw_panel.set_active(False)
+                self._set_switch_state(self.sw_panel, False)
                 self.sw_panel.set_sensitive(False)
                 self.btn_panel_wake.set_sensitive(False)
                 _set_tooltip(self.sw_panel, "Client is offline over SSH")
@@ -2289,9 +2714,10 @@ class SidecarWindow:
             self.lbl_panel_subtitle.set_text(f"{conn_part} · {bl_part}")
 
             if stream_live:
+                is_streaming = bool(st.get("moonlight_streaming"))
                 if is_blanked or panel_is_off is True:
                     self._set_pill_state(self.panel_pill, self.lbl_panel_badge, "Blanked", "warn")
-                    self.sw_panel.set_active(True)
+                    self._set_switch_state(self.sw_panel, True)
                     self.sw_panel.set_sensitive(False)
                     self.btn_panel_wake.set_sensitive(not self._panel_busy)
                     _set_tooltip(
@@ -2300,11 +2726,12 @@ class SidecarWindow:
                     )
                     _set_tooltip(self.btn_panel_wake, "Wake client backlight without interrupting stream")
                 else:
-                    self._set_pill_state(self.panel_pill, self.lbl_panel_badge, "On (Streaming)", "ok")
-                    self.sw_panel.set_active(True)
+                    label = "On (Streaming)" if is_streaming else "On (In Use)"
+                    self._set_pill_state(self.panel_pill, self.lbl_panel_badge, label, "active")
+                    self._set_switch_state(self.sw_panel, True)
                     self.sw_panel.set_sensitive(False)
                     self.btn_panel_wake.set_sensitive(not self._panel_busy)
-                    _set_tooltip(self.sw_panel, "Client display stays on while streaming")
+                    _set_tooltip(self.sw_panel, "Client display stays on while stream service is active")
                     _set_tooltip(self.btn_panel_wake, "Wake client backlight without interrupting stream")
                 return
 
@@ -2322,7 +2749,7 @@ class SidecarWindow:
                 sw_on = False
 
             self._set_pill_state(self.panel_pill, self.lbl_panel_badge, badge, state)
-            self.sw_panel.set_active(sw_on)
+            self._set_switch_state(self.sw_panel, sw_on)
             self.sw_panel.set_sensitive(not self._panel_busy)
             self.btn_panel_wake.set_sensitive(not self._panel_busy)
             _set_tooltip(self.sw_panel, "Toggle client DRM and backlight independently")
@@ -2370,7 +2797,7 @@ class SidecarWindow:
 
         self._syncing_switches = True
         try:
-            self.sw_stream.set_active(active)
+            self._set_switch_state(self.sw_stream, active)
         finally:
             self._syncing_switches = False
 
@@ -2382,7 +2809,7 @@ class SidecarWindow:
             self._set_pill_state(self.stream_pill, self.lbl_stream_badge, "Client Failed", "error")
             self.lbl_banner.set_text(f"{virt_spec} · {service_state}")
         elif active and st.get("moonlight_streaming"):
-            self._set_pill_state(self.stream_pill, self.lbl_stream_badge, "Streaming Live", "ok")
+            self._set_pill_state(self.stream_pill, self.lbl_stream_badge, "Streaming Live", "active")
             self.lbl_banner.set_text(f"{virt_spec} · {st['client_name']}")
         elif active:
             self._set_pill_state(self.stream_pill, self.lbl_stream_badge, "Virtual Active", "active")
@@ -2426,6 +2853,7 @@ class SidecarWindow:
             self._hide_alert()
 
         self.topology_canvas.update(st)
+        self._sync_layout_toolbar()
         self._update_panel_controls(st)
         return False
 

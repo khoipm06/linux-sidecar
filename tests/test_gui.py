@@ -255,6 +255,7 @@ class _FakeSwitch(_FakeWidget):
     def __init__(self) -> None:
         super().__init__()
         self.active = False
+        self.state = False
 
     def set_active(self, val: bool) -> None:
         new_val = bool(val)
@@ -262,9 +263,23 @@ class _FakeSwitch(_FakeWidget):
         self.active = new_val
         if changed:
             self.emit("notify::active", None)
+            cb_entry = self.callbacks.get("state-set")
+            if cb_entry is not None:
+                cb, extra = cb_entry
+                handled = cb(self, new_val, *extra)
+                if not handled:
+                    self.state = new_val
+            else:
+                self.state = new_val
 
     def get_active(self) -> bool:
         return self.active
+
+    def set_state(self, val: bool) -> None:
+        self.state = bool(val)
+
+    def get_state(self) -> bool:
+        return self.state
 
 
 class _FakeRadioButton(_FakeWidget):
@@ -574,16 +589,15 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(layout.position, pos)
             self.assertEqual(layout.state, "inactive")
             self.assertEqual(len(layout.physical), 1)
-            self.assertIsNotNone(layout.link)
             p0 = layout.physical[0]
             if pos == "right":
-                self.assertGreater(layout.virtual.x, p0.x + p0.width)
+                self.assertGreaterEqual(layout.virtual.x, p0.x + p0.width)
             elif pos == "left":
-                self.assertLess(layout.virtual.x + layout.virtual.width, p0.x)
+                self.assertLessEqual(layout.virtual.x + layout.virtual.width, p0.x)
             elif pos == "below":
-                self.assertGreater(layout.virtual.y, p0.y + p0.height)
+                self.assertGreaterEqual(layout.virtual.y, p0.y + p0.height)
             elif pos == "above":
-                self.assertLess(layout.virtual.y + layout.virtual.height, p0.y)
+                self.assertLessEqual(layout.virtual.y + layout.virtual.height, p0.y)
 
         mismatch = _compute_topology_rects(
             _sample_status(capture_mismatch=True, captured_output="DP-1", physical_displays=[]),
@@ -806,6 +820,38 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(win.lbl_panel_badge.text, "Offline")
                 self.assertFalse(win.sw_panel.sensitive)
                 self.assertFalse(win.btn_panel_wake.sensitive)
+
+                # Dashboard drag-to-arrange updates toolbar and applies via controller.set_layout.
+                win._on_topology_dragged(1360, -1080, "above")
+                self.assertTrue(win.btn_layout_apply.sensitive)
+                self.assertTrue(win.btn_layout_reset.sensitive)
+                self.assertIn("Above", win.lbl_layout_hint.text)
+                with (
+                    patch.object(
+                        ctrl,
+                        "set_layout",
+                        return_value=(True, "Display layout applied."),
+                    ) as mock_layout,
+                    patch.object(
+                        ctrl,
+                        "get_status",
+                        return_value=_sample_status(position="above", virtual_x=1360, virtual_y=-1080),
+                    ),
+                ):
+                    win.btn_layout_apply.emit("clicked")
+                    for _ in range(50):
+                        if not win._layout_busy and not win._refreshing:
+                            break
+                        threading.Event().wait(0.01)
+                    mock_layout.assert_called_once_with("above", 1360, -1080)
+                self.assertFalse(win.btn_layout_apply.sensitive)
+                self.assertTrue(win.btn_layout_reset.sensitive)
+
+                # Power Off Panel on Stop defaults to True and persists when toggled off.
+                self.assertTrue(win.sw_panel_off_on_stop.get_active())
+                win.sw_panel_off_on_stop.set_active(False)
+                saved_cfg = win._collect_config_from_form()
+                self.assertFalse(saved_cfg["disable_client_panel_on_stop"])
 
     def test_gui_save_does_not_block_on_slow_doctor(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

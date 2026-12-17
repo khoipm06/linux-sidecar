@@ -199,9 +199,7 @@ class TrayTests(unittest.TestCase):
                 self.assertEqual(_FakeGLib.app_name, "Linux Sidecar")
                 self.assertFalse(tray.item_panel_toggle.sensitive)
                 self.assertFalse(tray.item_panel_toggle.visible)
-                self.assertEqual(tray.item_layout.label, "Layout: Right")
-                self.assertTrue(tray.layout_submenu.shown)
-                self.assertTrue(tray.layout_items["right"].active)
+                self.assertFalse(hasattr(tray, "item_layout"))
 
                 # While streaming and panel is on, tray locks panel off action.
                 tray._apply_status({
@@ -243,8 +241,6 @@ class TrayTests(unittest.TestCase):
                 # Double underscores escape DBusMenu mnemonics, so raw displayed text stays bounded.
                 self.assertLessEqual(len(tray.item_client.label.replace("__", "_")), MAX_TRAY_LABEL)
                 self.assertLessEqual(len(tray.item_host.label.replace("__", "_")), MAX_TRAY_LABEL)
-                self.assertEqual(tray.item_layout.label, "Layout: Left")
-                self.assertTrue(tray.layout_items["left"].active)
 
                 # While streaming and panel is blanked, tray offers Wake Panel sending 'on'.
                 tray._apply_status({
@@ -275,22 +271,9 @@ class TrayTests(unittest.TestCase):
                         threading.Event().wait(0.01)
                     panel_mock.assert_called_once_with("toggle", verbose=False)
 
-                # Selecting a new layout from the submenu invokes set_position.
-                with patch.object(
-                    ctrl,
-                    "set_position",
-                    return_value=(True, "Display layout moved to above."),
-                ) as pos_mock:
-                    tray.layout_items["above"].set_active(True)
-                    for _ in range(100):
-                        if not tray.is_busy:
-                            break
-                        threading.Event().wait(0.01)
-                    pos_mock.assert_called_once_with("above")
-
                 tray._on_toggle_clicked(None)
                 for _ in range(100):
-                    if not tray.is_busy:
+                    if not tray.is_busy and not tray.is_refreshing:
                         break
                     threading.Event().wait(0.01)
                 self.assertFalse(tray.is_busy)
@@ -314,7 +297,7 @@ class TrayTests(unittest.TestCase):
                 if tray.lock_file is not None:
                     tray.lock_file.close()
 
-    def test_truncate_tray_label_and_controller_set_position(self) -> None:
+    def test_truncate_tray_label_and_controller_set_layout(self) -> None:
         self.assertEqual(truncate_tray_label("  short   text  ", 20), "short text")
         clamped = truncate_tray_label("x" * 100, 36)
         self.assertEqual(len(clamped), 36)
@@ -325,7 +308,7 @@ class TrayTests(unittest.TestCase):
             cfg_path.write_text(json.dumps({"position": "right"}), encoding="utf-8")
             ctrl = SidecarController(config_path=cfg_path)
 
-            ok, msg = ctrl.set_position("diagonal")
+            ok, msg = ctrl.set_layout("diagonal")
             self.assertFalse(ok)
             self.assertIn("Invalid", msg)
 
@@ -347,12 +330,14 @@ class TrayTests(unittest.TestCase):
             fake_backend.arrange.return_value = True
 
             with patch.object(ctrl, "get_backend", return_value=fake_backend):
-                ok, msg = ctrl.set_position("left")
+                ok, msg = ctrl.set_layout("above", 1360, -1080)
             self.assertTrue(ok)
-            self.assertIn("left", msg)
+            self.assertIn("applied", msg)
             fake_backend.arrange.assert_called_once_with(["HDMI-1"])
             saved = json.loads(cfg_path.read_text(encoding="utf-8"))
-            self.assertEqual(saved["position"], "left")
+            self.assertEqual(saved["position"], "above")
+            self.assertEqual(saved["virtual_x"], 1360)
+            self.assertEqual(saved["virtual_y"], -1080)
 
     def test_tray_symlink_entrypoint_with_config_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
