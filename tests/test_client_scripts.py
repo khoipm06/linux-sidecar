@@ -578,6 +578,18 @@ class ClientScreenTests(unittest.TestCase):
             self.assertEqual((paths["drm"] / "status").read_text(encoding="utf-8").strip(), "off")
             self.assertEqual((paths["bl"] / "bl_power").read_text(encoding="utf-8").strip(), "4")
 
+    def test_set_host_writes_stream_env_and_rejects_unsafe_input(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._create_fake_sysfs(pathlib.Path(tmp))
+            res_ok = self._run_screen(["set-host", "192.0.2.10"], paths)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            env_file = paths["state"] / "stream.env"
+            self.assertTrue(env_file.is_file())
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "SIDECAR_HOST_ADDRESS=192.0.2.10\n")
+
+            res_bad = self._run_screen(["set-host", "bad\nhost"], paths)
+            self.assertEqual(res_bad.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

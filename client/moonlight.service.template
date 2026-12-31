@@ -17,10 +17,12 @@ StandardError=journal
 Environment=XDG_RUNTIME_DIR=/run/user/{{CLIENT_UID}}
 Environment=QT_QPA_PLATFORM=eglfs
 Environment=QT_QPA_EGLFS_ALWAYS_SET_MODE=1
+Environment=SIDECAR_HOST_ADDRESS={{HOST_ADDRESS}}
 Environment=SIDECAR_STREAM_SERVICE={{SERVICE_NAME}}{{INPUT_ISOLATION_LINES}}
+EnvironmentFile=-/run/linux-sidecar/stream.env
 
 ExecStartPre=+/usr/local/bin/sidecar-screen on --prepare-stream
-ExecStart={{MOONLIGHT_BIN}} stream {{HOST_ADDRESS}} "{{APP_NAME}}" --quit-after
+ExecStart=/bin/sh -c 'exec "$1" stream "${SIDECAR_HOST_ADDRESS:-{{HOST_ADDRESS}}}" "$2" --quit-after' _ {{MOONLIGHT_BIN}} "{{APP_NAME}}"
 ExecStop=/bin/sh -c 'pid="$1"; [ -n "$pid" ] || exit 0; kill -TERM "$pid" 2>/dev/null || exit 0; i=0; while [ $i -lt 10 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.2; i=$((i + 1)); done; kill -KILL "$pid" 2>/dev/null || true' _ $MAINPID
 ExecStopPost=+/usr/local/bin/sidecar-screen off --restore-tty
 SuccessExitStatus=SIGINT SIGTERM SIGKILL 130 137 143

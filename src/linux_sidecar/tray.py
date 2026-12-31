@@ -384,9 +384,28 @@ class SidecarTray:
             return False
 
         active = bool(st.get("virtual_active"))
+        ml_err = str(st.get("moonlight_error") or "").strip()
+        client_failed = bool(
+            st.get("client_service_failed")
+            or (
+                st.get("client_mode") == "ssh-systemd"
+                and st.get("client_online")
+                and (
+                    str(st.get("raw_service_state") or "") == "failed"
+                    or (bool(ml_err) and not st.get("moonlight_streaming"))
+                )
+            )
+        )
         if active:
-            self.indicator.set_icon_full(tray_icon_spec(active=True), "Extended display active")
-            self._set_item_label(self.item_header, "Extended Display: Active")
+            if client_failed:
+                self.indicator.set_icon_full("dialog-warning", "Extended display client error")
+                self._set_item_label(self.item_header, "Extended Display: Client Error")
+            elif st.get("capture_mismatch"):
+                self.indicator.set_icon_full("dialog-warning", "Extended display capture mismatch")
+                self._set_item_label(self.item_header, "Extended Display: Mismatch")
+            else:
+                self.indicator.set_icon_full(tray_icon_spec(active=True), "Extended display active")
+                self._set_item_label(self.item_header, "Extended Display: Active")
             self._set_item_label(self.item_toggle, "Turn Off Extended Display")
         else:
             self.indicator.set_icon_full(tray_icon_spec(active=False), "Extended display inactive")

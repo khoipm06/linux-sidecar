@@ -237,6 +237,8 @@ class TrayTests(unittest.TestCase):
                 self.assertFalse(tray.item_panel_toggle.sensitive)
                 self.assertIn("On (In Use)", tray.item_panel_toggle.label)
                 self.assertIn("Disconnected", tray.item_client.label)
+                self.assertEqual(tray.item_header.label, "Extended Display: Client Error")
+                self.assertEqual(tray.indicator.icon, "dialog-warning")
                 self.assertNotIn("backlight", tray.item_client.label)
                 # Double underscores escape DBusMenu mnemonics, so raw displayed text stays bounded.
                 self.assertLessEqual(len(tray.item_client.label.replace("__", "_")), MAX_TRAY_LABEL)

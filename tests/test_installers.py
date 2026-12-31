@@ -265,7 +265,9 @@ class InstallerTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             unit = (root / "etc" / "systemd" / "system" / "moonlight.service").read_text(encoding="utf-8")
-            self.assertIn('stream my-host "Desktop"', unit)
+            self.assertIn("Environment=SIDECAR_HOST_ADDRESS=my-host", unit)
+            self.assertIn("EnvironmentFile=-/run/linux-sidecar/stream.env", unit)
+            self.assertIn('"Desktop"', unit)
 
 
 if __name__ == "__main__":

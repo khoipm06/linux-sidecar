@@ -2791,7 +2791,11 @@ class SidecarWindow:
             or (
                 st.get("client_mode") == "ssh-systemd"
                 and st.get("client_online")
-                and (raw_svc == "failed" or service_state.startswith("failed"))
+                and (
+                    raw_svc == "failed"
+                    or service_state.startswith("failed")
+                    or (bool(ml_err) and not st.get("moonlight_streaming"))
+                )
             )
         )
 
@@ -3033,10 +3037,17 @@ class SidecarWindow:
                 detail = f"Client unit targets {exec_target} instead of {report.get('hostname')}"
                 self._set_diag_row("client_target", "warn", "Host Mismatch", detail, show_action=True)
                 issues.append(detail)
-            elif raw_svc == "failed":
-                detail = f"Client unit failed: {ml_err or cst.get('service_state', 'failed')}"
-                self._set_diag_row("client_target", "error", "Unit Failed", detail, show_action=False)
-                issues.append("Client Moonlight service failed")
+            elif raw_svc == "failed" or (bool(ml_err) and not cst.get("moonlight_streaming")):
+                detail = ml_err or cst.get("service_state", "failed")
+                badge = "Unit Failed" if raw_svc == "failed" else "Disconnected"
+                self._set_diag_row(
+                    "client_target",
+                    "error",
+                    badge,
+                    f"Client error: {detail}",
+                    show_action=False,
+                )
+                issues.append("Client Moonlight connection failed")
             else:
                 self._set_diag_row(
                     "client_target",

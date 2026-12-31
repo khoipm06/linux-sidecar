@@ -443,7 +443,7 @@ class SidecarController:
         client_service_failed = bool(
             client_info["mode"] == "ssh-systemd"
             and client_info.get("online")
-            and raw_svc == "failed"
+            and (raw_svc == "failed" or (bool(ml_err) and not ml_streaming))
         )
         panel_blanked_while_streaming = bool(
             client_info["mode"] == "ssh-systemd"

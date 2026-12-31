@@ -735,6 +735,27 @@ def mark_keep_next_stop(cfg: ClientConfig) -> int:
         return 0
 
 
+def set_stream_host(cfg: ClientConfig, host: str) -> int:
+    clean = host.strip()
+    if (
+        not clean
+        or clean.startswith("-")
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean)
+    ):
+        print(f"Error: invalid host address '{host}'.", file=sys.stderr)
+        return 1
+    with _screen_lock(cfg.state_dir):
+        try:
+            cfg.state_dir.mkdir(parents=True, exist_ok=True)
+            (cfg.state_dir / "stream.env").write_text(
+                f"SIDECAR_HOST_ADDRESS={clean}\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            return 1
+        return 0
+
+
 def toggle_screen(cfg: ClientConfig) -> str:
     with _screen_lock(cfg.state_dir):
         if cfg.screen_off_mode == "none":
@@ -1073,6 +1094,11 @@ def build_parser() -> argparse.ArgumentParser:
         "keep-next-stop",
         help="Skip powering off the local display panel on the next moonlight.service ExecStopPost.",
     )
+    host_p = sub.add_parser(
+        "set-host",
+        help="Write runtime host address override for moonlight.service.",
+    )
+    host_p.add_argument("host", help="Reachable host IP or hostname.")
     watch_p = sub.add_parser("watch", help="Watch keyboard input devices for the toggle shortcut.")
     watch_p.add_argument(
         "--once",
@@ -1097,6 +1123,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "keep-next-stop":
         return mark_keep_next_stop(cfg)
+    if args.command == "set-host":
+        return set_stream_host(cfg, args.host)
     if args.command == "watch":
         return watch_loop(cfg, once=args.once)
     return 1

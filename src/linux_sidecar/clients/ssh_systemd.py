@@ -163,42 +163,50 @@ class SshSystemdClientAdapter(ClientAdapter):
         )
         err_regex = (
             "invalid ELF header|error while loading shared libraries|"
-            "Failed to connect|Connection refused|timed out|No connected display|"
+            "Failed to connect|ConnectionRefusedError|Connection refused|is now offline|"
+            "timed out|No connected display|"
             "Could not (open|create|initialize|find|connect|load)|"
             "Permission denied|EGL.*fail|KMS.*fail"
         )
         start_script = (
+            'host_ip="${SSH_CONNECTION%% *}"; '
+            'if [ -n "$host_ip" ] && [ -x /usr/local/bin/sidecar-screen ]; then '
+            f'{prefix}/usr/local/bin/sidecar-screen set-host "$host_ip" >/dev/null 2>&1 || true; '
+            "fi; "
             f"{prefix}systemctl start {q_svc} || exit $?; "
             "i=0; "
-            "while [ $i -lt 6 ]; do "
+            "while [ $i -lt 25 ]; do "
             f'act=$(systemctl show -p ActiveState --value {q_svc} 2>/dev/null || true); '
             f'sub=$(systemctl show -p SubState --value {q_svc} 2>/dev/null || true); '
             '[ -z "$act" ] && exit 0; '
+            'jlog=""; jerr=""; '
+            'if command -v journalctl >/dev/null 2>&1; then '
+            f'inv=$(systemctl show -p InvocationID --value {q_svc} 2>/dev/null || true); '
+            'if [ -n "$inv" ]; then '
+            'jlog=$(journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager 2>/dev/null | tail -n 50 || true); '
+            'else '
+            f'jlog=$(journalctl -u {q_svc} --no-pager -n 25 2>/dev/null || true); '
+            'fi; '
+            f'jerr=$(printf "%s\\n" "$jlog" | grep -ivE "{err_ignore}" '
+            f'| grep -iE "{err_regex}" | tail -n 1 '
+            '| sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //;s/.*Qt Warning: //"); '
+            'fi; '
             'if [ "$act" = "failed" ] || [ "$act" = "inactive" ]; then '
             f'res=$(systemctl show -p Result --value {q_svc} 2>/dev/null || true); '
             f'code=$(systemctl show -p ExecMainStatus --value {q_svc} 2>/dev/null || true); '
-            f'inv=$(systemctl show -p InvocationID --value {q_svc} 2>/dev/null || true); '
-            'jerr=""; '
-            'if command -v journalctl >/dev/null 2>&1; then '
-            'if [ -n "$inv" ]; then '
-            'jlog=$(journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager 2>/dev/null | tail -n 40 || true); '
-            'else '
-            f'jlog=$(journalctl -u {q_svc} --no-pager -n 20 2>/dev/null || true); '
-            'fi; '
-            f'jerr=$(printf "%s\\n" "$jlog" | grep -ivE "{err_ignore}" | grep -iE "{err_regex}" | tail -n 1 '
-            '| sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
-            'fi; '
             'if [ -n "$jerr" ]; then printf "%s\\n" "$jerr" >&2; '
             'elif [ -n "$res" ] && [ "$res" != "success" ]; then '
             'printf "unit %s (%s, status %s)\\n" "$act" "$res" "${code:-?}" >&2; '
             'else printf "unit exited immediately (%s)\\n" "$act" >&2; fi; '
             'exit 1; fi; '
-            'if [ "$act" = "active" ] && [ "$sub" = "running" ]; then '
-            'if command -v journalctl >/dev/null 2>&1; then '
-            f'inv=$(systemctl show -p InvocationID --value {q_svc} 2>/dev/null || true); '
-            'if [ -n "$inv" ] && journalctl _SYSTEMD_INVOCATION_ID="$inv" --no-pager 2>/dev/null '
+            'if [ "$act" = "active" ] && [ "$sub" = "running" ] && [ -n "$jlog" ]; then '
+            'if printf "%s\\n" "$jlog" '
             '| grep -qE "Decoded frame|EGLRenderer|KMSDRM|Received first audio packet"; then '
-            'exit 0; fi; fi; fi; '
+            'exit 0; fi; fi; '
+            'if [ -n "$jerr" ]; then '
+            f'{prefix}systemctl stop {q_svc} >/dev/null 2>&1 || true; '
+            'printf "%s\\n" "$jerr" >&2; '
+            'exit 1; fi; '
             'sleep 0.3; i=$((i + 1)); done; exit 0'
         )
         timeout = int(self.config.get("ssh_timeout_sec", 3))
@@ -380,7 +388,8 @@ class SshSystemdClientAdapter(ClientAdapter):
             )
             err_regex = (
                 "invalid ELF header|error while loading shared libraries|"
-                "Failed to connect|Connection refused|timed out|No connected display|"
+                "Failed to connect|ConnectionRefusedError|Connection refused|is now offline|"
+                "timed out|No connected display|"
                 "Could not (open|create|initialize|find|connect|load)|"
                 "Permission denied|EGL.*fail|KMS.*fail"
             )
@@ -392,8 +401,14 @@ class SshSystemdClientAdapter(ClientAdapter):
                 else 'sudo_ok=na'
             )
             extra_snippet = (
-                f'exec_t=$(systemctl cat {q_svc} 2>/dev/null | '
-                'awk -F"stream " "/^ExecStart=/ && /stream / {split(\\$2, a, / /); print a[1]; exit}"); '
+                'exec_t=""; '
+                'if [ -r /run/linux-sidecar/stream.env ]; then '
+                'exec_t=$(awk -F= "/^SIDECAR_HOST_ADDRESS=/{print \\$2; exit}" '
+                '/run/linux-sidecar/stream.env 2>/dev/null || true); fi; '
+                f'if [ -z "$exec_t" ]; then exec_t=$(systemctl cat {q_svc} 2>/dev/null | '
+                'awk -F= "/^Environment=SIDECAR_HOST_ADDRESS=/{print \\$3; exit}"); fi; '
+                f'if [ -z "$exec_t" ]; then exec_t=$(systemctl cat {q_svc} 2>/dev/null | '
+                'awk -F"stream " "/^ExecStart=/ && /stream / {split(\\$2, a, / /); print a[1]; exit}"); fi; '
                 'socks=0; '
                 'if command -v ss >/dev/null 2>&1; then '
                 'socks=$(ss -tunap 2>/dev/null | grep -c "moonlight" || true); '
@@ -411,9 +426,11 @@ class SshSystemdClientAdapter(ClientAdapter):
                 'if [ "$svc" = "active" ] && printf "%s\\n" "$jlog" | '
                 'grep -qE "Decoded frame|EGLRenderer|KMSDRM|Received first audio packet"; then '
                 'ml_stream=1; fi; '
+                'if [ "$ml_stream" -eq 0 ]; then '
                 'ml_err=$(printf "%s\\n" "$jlog" | '
                 f'grep -ivE "{err_ignore}" | grep -iE "{err_regex}" | '
                 'tail -n 1 | sed "s/.*moonlight\\[[0-9]*\\]: //;s/.*Qt Critical: //"); '
+                'fi; '
                 'fi; '
                 'if [ "$svc" = "failed" ] && [ -z "$ml_err" ]; then '
                 f'f_res=$(systemctl show -p Result --value {q_svc} 2>/dev/null || true); '
