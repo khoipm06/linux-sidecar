@@ -269,6 +269,28 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("EnvironmentFile=-/run/linux-sidecar/stream.env", unit)
             self.assertIn('"Desktop"', unit)
 
+            # Without --host-address, mDNS, or Moonlight.conf, install-client defaults to 'auto'.
+            root_auto = pathlib.Path(tmp) / "stage_auto"
+            res_auto = subprocess.run(
+                [
+                    str(INSTALL_CLIENT),
+                    "--root", str(root_auto),
+                    "--user", "alice",
+                    "--group", "alice",
+                    "--uid", "1001",
+                    "--home", str(root / "empty_home"),
+                    "--non-interactive",
+                ],
+                env={**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+            unit_auto = (
+                root_auto / "etc" / "systemd" / "system" / "moonlight.service"
+            ).read_text(encoding="utf-8")
+            self.assertIn("Environment=SIDECAR_HOST_ADDRESS=auto", unit_auto)
+
 
 if __name__ == "__main__":
     unittest.main()

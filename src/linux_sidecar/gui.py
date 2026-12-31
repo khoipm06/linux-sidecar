@@ -27,6 +27,7 @@ from linux_sidecar.discover import (
     configure_sunshine_conf,
     discover_lan_clients,
     find_sunshine_config_dir,
+    preferred_client_address,
 )
 from linux_sidecar.icons import ICON_NAME_ACTIVE, configure_app_identity, icon_file_path
 from linux_sidecar.layout import infer_position_from_offset, snap_virtual_position
@@ -2479,14 +2480,16 @@ class SidecarWindow:
         idx = row.get_index()
         if 0 <= idx < len(self._discovered):
             c = self._discovered[idx]
+            port = int(self.spn_client_port.get_value()) if hasattr(self, "spn_client_port") else 22
+            addr = preferred_client_address(c, port=port)
             self.client_mode_picker.set_active_id("ssh-systemd")
-            self.ent_client_host.set_text(c.ip)
+            self.ent_client_host.set_text(addr)
             self.ent_client_user.set_text(c.ssh_user)
             if c.hostname:
                 self.ent_client_name.set_text(c.hostname)
             self._update_mode_sensitivity()
             self._set_feedback(
-                f"Selected {c.hostname} ({c.ip}). Click Save & Apply to persist.",
+                f"Selected {c.hostname or addr} ({addr}). Click Save & Apply to persist.",
                 is_error=False,
             )
 

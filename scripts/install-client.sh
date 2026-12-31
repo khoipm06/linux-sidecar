@@ -184,12 +184,11 @@ if [[ -z "$HOST_ADDRESS" ]]; then
 fi
 
 if [[ -z "$HOST_ADDRESS" && "$NON_INTERACTIVE" == false && -t 0 ]]; then
-    read -r -p "Sunshine host name or IP address: " HOST_ADDRESS
+    read -r -p "Sunshine host name, IP address, or 'auto' [auto]: " HOST_ADDRESS
 fi
 
 if [[ -z "$HOST_ADDRESS" ]]; then
-    echo "Error: --host-address is required (or could not be auto-discovered via mDNS/Moonlight.conf)." >&2
-    exit 1
+    HOST_ADDRESS="auto"
 fi
 
 validate_safe_token "--host-address" "$HOST_ADDRESS" '^[][A-Za-z0-9._:-]+$'

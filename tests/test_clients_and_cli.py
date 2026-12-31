@@ -512,6 +512,56 @@ exit 0
             self.assertIn("sidecar-screen off", stop_lines[0])
             self.assertIn("sidecar-screen keep-next-stop", stop_lines[1])
 
+    def test_ssh_adapter_rediscovers_changed_client_ip_and_resolves_host_ipv4(self) -> None:
+        from types import SimpleNamespace
+
+        from linux_sidecar.clients.ssh_systemd import (
+            SshSystemdClientAdapter,
+            _resolve_host_ipv4_for_target,
+        )
+        from linux_sidecar.discover import DiscoveredClient
+
+        route_out = "192.0.2.50 dev eth0 src 192.0.2.10 uid 1000\n"
+        with patch(
+            "linux_sidecar.clients.ssh_systemd.subprocess.run",
+            return_value=SimpleNamespace(returncode=0, stdout=route_out),
+        ):
+            self.assertEqual(_resolve_host_ipv4_for_target("192.0.2.50"), "192.0.2.10")
+
+        adapter = SshSystemdClientAdapter({
+            "client_host": "192.0.2.99",
+            "client_name": "spare-client",
+            "client_user": "alice",
+            "use_sudo": True,
+        })
+        fallback_client = DiscoveredClient(
+            ip="192.0.2.55",
+            hostname="spare-client",
+            ssh_user="alice",
+            has_moonlight=True,
+            has_client_conf=True,
+            has_moonlight_unit=True,
+            sudo_ok=True,
+        )
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(cmd)
+            if "alice@192.0.2.99" in cmd:
+                return SimpleNamespace(returncode=255, stdout="", stderr="No route to host")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with (
+            patch("linux_sidecar.clients.ssh_systemd.subprocess.run", side_effect=fake_run),
+            patch("linux_sidecar.clients.ssh_systemd.discover_lan_clients", return_value=[fallback_client]),
+        ):
+            ok, msg = adapter.panel_action("on")
+        self.assertTrue(ok)
+        self.assertIn("192.0.2.55", msg)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("alice@192.0.2.99", calls[0])
+        self.assertIn("alice@192.0.2.55", calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()

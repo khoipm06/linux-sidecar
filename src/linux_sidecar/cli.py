@@ -30,6 +30,7 @@ from linux_sidecar.discover import (
     discover_lan_clients,
     discover_sunshine_hosts,
     find_sunshine_config_dir,
+    preferred_client_address,
 )
 from linux_sidecar.gui import launch_gui
 from linux_sidecar.tray import SidecarTray
@@ -238,13 +239,14 @@ def handle_setup(args: argparse.Namespace, config_path: pathlib.Path) -> int:
         ready_clients = [c for c in clients if c.has_moonlight_unit or c.has_moonlight]
         if len(ready_clients) == 1:
             chosen = ready_clients[0]
+            target_addr = preferred_client_address(chosen, port=args.port)
             cfg["client_mode"] = "ssh-systemd"
-            cfg["client_host"] = chosen.ip
+            cfg["client_host"] = target_addr
             cfg["client_user"] = chosen.ssh_user
             cfg["client_port"] = args.port
             if chosen.hostname:
                 cfg["client_name"] = chosen.hostname
-            print(f"Auto-selected client: {chosen.hostname} ({chosen.ssh_user}@{chosen.ip})")
+            print(f"Auto-selected client: {chosen.hostname} ({chosen.ssh_user}@{target_addr})")
         else:
             cfg["client_mode"] = "manual"
             print("Using 'manual' client mode (connect from any Moonlight device).")

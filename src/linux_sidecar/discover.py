@@ -53,10 +53,27 @@ def local_ipv4_addresses() -> list[str]:
     return ips
 
 
+def preferred_client_address(client: DiscoveredClient, port: int = 22) -> str:
+    """Prefer a stable .local mDNS hostname over a volatile IP when locally resolvable."""
+    host = client.hostname.strip().rstrip(".")
+    if host:
+        mdns_name = host if host.endswith(".local") else f"{host}.local"
+        try:
+            infos = socket.getaddrinfo(mdns_name, port, type=socket.SOCK_STREAM)
+            resolved_ips = {info[4][0].split("%", 1)[0] for info in infos if info[4]}
+            if resolved_ips and (not client.ip or client.ip in resolved_ips):
+                return mdns_name
+        except OSError:
+            pass
+    return client.ip
+
+
 def host_target_matches_local(target: str) -> bool:
     clean = target.strip().rstrip(".")
     if not clean:
         return False
+    if clean.lower() == "auto":
+        return True
     local_name = socket.gethostname().strip()
     local_names = {
         local_name.lower(),

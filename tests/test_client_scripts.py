@@ -590,6 +590,40 @@ class ClientScreenTests(unittest.TestCase):
             res_bad = self._run_screen(["set-host", "bad\nhost"], paths)
             self.assertEqual(res_bad.returncode, 1)
 
+            # Reset via set-host auto removes stream.env, and prepare-stream + ExecStopPost stays ephemeral.
+            res_auto = self._run_screen(["set-host", "auto"], paths)
+            self.assertEqual(res_auto.returncode, 0, res_auto.stderr)
+            self.assertFalse(env_file.exists())
+
+            mod = _load_sidecar_screen_module()
+            cfg = mod.ClientConfig(
+                drm_connector="auto",
+                backlight_device="auto",
+                screen_off_mode="drm",
+                restore_brightness="auto",
+                tty_device="/dev/tty1",
+                restore_getty=False,
+                boot_screen_off=False,
+                screen_toggle_enabled=False,
+                screen_toggle_key="ctrl+alt+enter",
+                screen_toggle_debounce=2.0,
+                stream_service="moonlight.service",
+                stream_stop_panel="off",
+                sysfs_root=paths["sysfs"],
+                state_dir=paths["state"],
+                wait_for_connect=False,
+            )
+            with (
+                patch.dict(os.environ, {"SIDECAR_HOST_ADDRESS": "auto"}, clear=False),
+                patch.object(mod, "_discover_sunshine_ipv4", return_value="192.0.2.44"),
+            ):
+                self.assertEqual(mod.screen_on(cfg, prepare_stream=True), 0)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "SIDECAR_HOST_ADDRESS=192.0.2.44\n")
+
+            with patch.dict(os.environ, {"SERVICE_RESULT": "success"}, clear=False):
+                self.assertEqual(mod.screen_off(cfg, restore_tty=True), 0)
+            self.assertFalse(env_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

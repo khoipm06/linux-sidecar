@@ -14,6 +14,7 @@ from linux_sidecar.discover import (
     configure_sunshine_conf,
     find_sunshine_config_dir,
     host_target_matches_local,
+    preferred_client_address,
     read_sunshine_conf,
     read_sunshine_paired_devices,
     sunshine_input_state,
@@ -96,8 +97,24 @@ class DiscoverAndSetupTests(unittest.TestCase):
         ):
             self.assertTrue(host_target_matches_local("workstation"))
             self.assertTrue(host_target_matches_local("workstation.local"))
+            self.assertTrue(host_target_matches_local("auto"))
             self.assertTrue(host_target_matches_local("192.0.2.10"))
             self.assertFalse(host_target_matches_local("192.0.2.99"))
+
+    def test_preferred_client_address_uses_mdns_when_resolvable(self) -> None:
+        client = DiscoveredClient(
+            ip="192.0.2.50",
+            hostname="spare-client",
+            ssh_user="alice",
+            has_moonlight=True,
+            has_client_conf=True,
+            has_moonlight_unit=True,
+            sudo_ok=True,
+        )
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.0.2.50", 22))]):
+            self.assertEqual(preferred_client_address(client), "spare-client.local")
+        with patch("socket.getaddrinfo", side_effect=OSError("no mDNS")):
+            self.assertEqual(preferred_client_address(client), "192.0.2.50")
 
     def test_setup_auto_picks_single_ready_client(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

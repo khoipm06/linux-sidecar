@@ -4,18 +4,79 @@ from __future__ import annotations
 
 import pathlib
 import shlex
+import shutil
+import socket
 import subprocess
 from typing import Any
 
 from linux_sidecar.clients.base import ClientAdapter
 from linux_sidecar.config import effective_client_user, str_field
+from linux_sidecar.discover import discover_lan_clients
 
 
-def build_ssh_base_cmd(cfg: dict[str, Any], timeout_override: int | None = None) -> list[str]:
+def _resolve_host_ipv4_for_target(client_host: str) -> str:
+    """Return the local outbound IPv4 address used to reach client_host, if available."""
+    if not client_host or not shutil.which("ip"):
+        return ""
+    dest = client_host.strip()
+    try:
+        infos = socket.getaddrinfo(dest, None, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        if infos and infos[0][4]:
+            dest = str(infos[0][4][0])
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(
+            ["ip", "-4", "-o", "route", "get", dest],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode == 0:
+            tokens = res.stdout.split()
+            for idx, tok in enumerate(tokens):
+                if tok == "src" and idx + 1 < len(tokens):
+                    candidate = tokens[idx + 1].strip()
+                    if candidate and ":" not in candidate:
+                        return candidate
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def _find_reachable_client_fallback(cfg: dict[str, Any]) -> str:
+    """Rediscover a client's current IP when its configured address has changed."""
+    configured_host = str_field(cfg, "client_host")
+    client_name = str_field(cfg, "client_name")
+    targets = {
+        val.strip().rstrip(".").removesuffix(".local").lower()
+        for val in (configured_host, client_name)
+        if val and val.strip()
+    }
+    if not targets:
+        return ""
+    user = effective_client_user(cfg)
+    port = int(cfg.get("client_port", 22))
+    try:
+        found = discover_lan_clients(ssh_user=user, port=port, timeout=1)
+    except Exception:
+        return ""
+    for item in found:
+        item_host = item.hostname.strip().rstrip(".").removesuffix(".local").lower()
+        if item_host and item_host in targets and item.ip != configured_host:
+            return item.ip
+    return ""
+
+
+def build_ssh_base_cmd(
+    cfg: dict[str, Any],
+    timeout_override: int | None = None,
+    host_override: str | None = None,
+) -> list[str]:
     timeout = timeout_override if timeout_override is not None else int(cfg.get("ssh_timeout_sec", 3))
     port = int(cfg.get("client_port", 22))
     user = effective_client_user(cfg)
-    host = str_field(cfg, "client_host")
+    host = host_override if host_override is not None else str_field(cfg, "client_host")
 
     cmd = [
         "ssh",
@@ -127,20 +188,44 @@ def format_service_state(remote: dict[str, str]) -> str:
 class SshSystemdClientAdapter(ClientAdapter):
     mode = "ssh-systemd"
 
+    def _run_ssh(
+        self,
+        remote_args: list[str],
+        *,
+        timeout: int,
+        timeout_override: int | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        host = str_field(self.config, "client_host")
+        ssh_cmd = build_ssh_base_cmd(self.config, timeout_override=timeout_override) + remote_args
+        try:
+            res = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            fallback = _find_reachable_client_fallback(self.config)
+            if fallback:
+                fb_cmd = build_ssh_base_cmd(
+                    self.config, timeout_override=timeout_override, host_override=fallback
+                ) + remote_args
+                res = subprocess.run(fb_cmd, capture_output=True, text=True, timeout=timeout)
+                return res, fallback
+            raise
+        if res.returncode == 255 and host:
+            fallback = _find_reachable_client_fallback(self.config)
+            if fallback:
+                fb_cmd = build_ssh_base_cmd(
+                    self.config, timeout_override=timeout_override, host_override=fallback
+                ) + remote_args
+                res = subprocess.run(fb_cmd, capture_output=True, text=True, timeout=timeout)
+                return res, fallback
+        return res, host
+
     def _run_service_action(self, action: str) -> tuple[bool, str]:
         service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
         prefix = "sudo -n " if self.config.get("use_sudo", True) else ""
         remote_cmd = f"{prefix}systemctl {shlex.quote(action)} {shlex.quote(service)}"
 
         timeout = int(self.config.get("ssh_timeout_sec", 3))
-        ssh_cmd = build_ssh_base_cmd(self.config) + [remote_cmd]
         try:
-            res = subprocess.run(
-                ssh_cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout + 15,
-            )
+            res, _ = self._run_ssh([remote_cmd], timeout=timeout + 15)
         except subprocess.TimeoutExpired:
             return False, f"SSH command timed out connecting to {str_field(self.config, 'client_host')}."
         except OSError as exc:
@@ -157,23 +242,31 @@ class SshSystemdClientAdapter(ClientAdapter):
         service = str_field(self.config, "client_service", "moonlight.service") or "moonlight.service"
         prefix = "sudo -n " if self.config.get("use_sudo", True) else ""
         q_svc = shlex.quote(service)
+        host_ipv4 = _resolve_host_ipv4_for_target(host)
         err_ignore = (
             "Qt Warning: Could not set cursor|Detected locale|"
             "No translation available|Unable to detect Wayland"
         )
         err_regex = (
-            "invalid ELF header|error while loading shared libraries|"
+            "invalid ELF header|error while loading shared libraries|symbol lookup error|"
             "Failed to connect|ConnectionRefusedError|Connection refused|is now offline|"
             "timed out|No connected display|"
             "Could not (open|create|initialize|find|connect|load)|"
             "Permission denied|EGL.*fail|KMS.*fail"
         )
-        start_script = (
-            'host_ip="${SSH_CONNECTION%% *}"; '
+        host_setup = (
+            f'host_ip={shlex.quote(host_ipv4)}; '
+            'if [ -z "$host_ip" ]; then '
+            'ssh_src="${SSH_CONNECTION%% *}"; '
+            'case "$ssh_src" in *:*) ;; *) host_ip="$ssh_src" ;; esac; '
+            "fi; "
             'if [ -n "$host_ip" ] && [ -x /usr/local/bin/sidecar-screen ]; then '
             f'{prefix}/usr/local/bin/sidecar-screen set-host "$host_ip" >/dev/null 2>&1 || true; '
             "fi; "
-            f"{prefix}systemctl start {q_svc} || exit $?; "
+        )
+        start_script = (
+            host_setup
+            + f"{prefix}systemctl start {q_svc} || exit $?; "
             "i=0; "
             "while [ $i -lt 25 ]; do "
             f'act=$(systemctl show -p ActiveState --value {q_svc} 2>/dev/null || true); '
@@ -210,23 +303,17 @@ class SshSystemdClientAdapter(ClientAdapter):
             'sleep 0.3; i=$((i + 1)); done; exit 0'
         )
         timeout = int(self.config.get("ssh_timeout_sec", 3))
-        ssh_cmd = build_ssh_base_cmd(self.config) + [f"sh -c {shlex.quote(start_script)}"]
         try:
-            res = subprocess.run(
-                ssh_cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout + 15,
-            )
+            res, used_host = self._run_ssh([f"sh -c {shlex.quote(start_script)}"], timeout=timeout + 15)
         except subprocess.TimeoutExpired:
             return False, f"Failed to start {service} on {host}: SSH command timed out."
         except OSError as exc:
             return False, f"Failed to start {service} on {host}: {exc}"
 
         if res.returncode == 0:
-            return True, f"Started {service} on {host}."
+            return True, f"Started {service} on {used_host}."
         err = res.stderr.strip() or f"ssh exited with status {res.returncode}"
-        return False, f"Failed to start {service} on {host}: {err}"
+        return False, f"Failed to start {service} on {used_host}: {err}"
 
     def stop(self) -> tuple[bool, str]:
         host = str_field(self.config, "client_host")
@@ -257,21 +344,15 @@ class SshSystemdClientAdapter(ClientAdapter):
             )
 
         timeout = int(self.config.get("ssh_timeout_sec", 3))
-        ssh_cmd = build_ssh_base_cmd(self.config) + [f"sh -c {shlex.quote(stop_script)}"]
         try:
-            res = subprocess.run(
-                ssh_cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout + 15,
-            )
+            res, used_host = self._run_ssh([f"sh -c {shlex.quote(stop_script)}"], timeout=timeout + 15)
         except subprocess.TimeoutExpired:
             return False, f"remote stop failed: SSH command timed out connecting to {host}."
         except OSError as exc:
             return False, f"remote stop failed: Failed to execute ssh: {exc}"
 
         if res.returncode == 0:
-            return True, f"Stopped {service} on {host}."
+            return True, f"Stopped {service} on {used_host}."
         err = res.stderr.strip() or f"ssh exited with status {res.returncode}"
         return False, f"remote stop failed: {err}"
 
@@ -288,14 +369,8 @@ class SshSystemdClientAdapter(ClientAdapter):
         prefix = "sudo -n " if (use_sudo and action != "status") else ""
         remote_cmd = f"{prefix}/usr/local/bin/sidecar-screen {shlex.quote(action)}"
         timeout = int(self.config.get("ssh_timeout_sec", 3))
-        ssh_cmd = build_ssh_base_cmd(self.config) + [remote_cmd]
         try:
-            res = subprocess.run(
-                ssh_cmd,
-                capture_output=True,
-                text=True,
-                timeout=timeout + 15,
-            )
+            res, used_host = self._run_ssh([remote_cmd], timeout=timeout + 15)
         except subprocess.TimeoutExpired:
             return False, f"SSH command timed out connecting to {host}."
         except OSError as exc:
@@ -304,9 +379,9 @@ class SshSystemdClientAdapter(ClientAdapter):
             out = res.stdout.strip()
             if action == "status" and out:
                 return True, out
-            return True, f"Client panel action '{action}' completed on {host}."
+            return True, f"Client panel action '{action}' completed on {used_host}."
         err = res.stderr.strip() or f"ssh exited with status {res.returncode}"
-        return False, f"Failed to run panel action '{action}' on {host}: {err}"
+        return False, f"Failed to run panel action '{action}' on {used_host}: {err}"
 
     def status(self) -> dict[str, Any]:
         client_host = str_field(self.config, "client_host")
@@ -387,7 +462,7 @@ class SshSystemdClientAdapter(ClientAdapter):
                 "No translation available|Unable to detect Wayland"
             )
             err_regex = (
-                "invalid ELF header|error while loading shared libraries|"
+                "invalid ELF header|error while loading shared libraries|symbol lookup error|"
                 "Failed to connect|ConnectionRefusedError|Connection refused|is now offline|"
                 "timed out|No connected display|"
                 "Could not (open|create|initialize|find|connect|load)|"
@@ -455,9 +530,8 @@ class SshSystemdClientAdapter(ClientAdapter):
             )
             remote_probe = f"sh -c {shlex.quote(probe_script)}"
             timeout = min(int(self.config.get("ssh_timeout_sec", 3)), 5)
-            ssh_cmd = build_ssh_base_cmd(self.config, timeout_override=timeout) + [remote_probe]
             try:
-                res = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout + 4)
+                res, _ = self._run_ssh([remote_probe], timeout=timeout + 4, timeout_override=timeout)
                 if res.returncode == 0:
                     online = True
                     remote_info = parse_remote_status_output(res.stdout)
